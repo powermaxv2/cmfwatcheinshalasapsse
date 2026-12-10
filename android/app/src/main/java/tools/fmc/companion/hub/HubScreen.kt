@@ -126,7 +126,7 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
                 try {
                     val pkg = ctx.assets.open("cmf-hub.wp2app").readBytes()
                     kInstall(ctx, model, pkg) { progress = it }
-                    msg = "CMF Hub v5 installé sur la montre ! Liaison réactivée."
+                    msg = "CMF Hub v6 installé sur la montre ! Liaison réactivée."
                     model.switchServices(true)
                     model.check()
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -142,7 +142,7 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
                 }
             }
         }, Modifier.fillMaxWidth().height(60.dp), enabled = progress == null && model.loader != null) {
-            Text("Envoyer à la montre (v5)", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            Text("Envoyer à la montre (v6)", fontSize = 19.sp, fontWeight = FontWeight.Bold)
         }
         progress?.let { LinearProgressIndicator({ it.toFloat() }, Modifier.fillMaxWidth()) }
         if (model.loader == null) Text("Connectez d'abord la montre dans l'onglet Montre (loader FMC requis).")

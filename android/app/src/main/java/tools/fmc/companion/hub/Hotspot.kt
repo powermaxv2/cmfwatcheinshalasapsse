@@ -10,7 +10,6 @@ import android.content.IntentFilter
 import android.net.TrafficStats
 import android.net.wifi.WifiManager
 import android.os.Build
-import android.provider.Settings
 import android.util.Log
 import androidx.compose.runtime.mutableStateOf
 import androidx.core.app.NotificationCompat
@@ -63,16 +62,17 @@ object HubLink {
 /**
  * Silent, screen-off phone hotspot control & statistics (NO Accessibility, NO screen wake).
  * - ON/OFF control:
- *   1. Shizuku Binder (ITetheringConnector via ShizukuBinderWrapper): works silently with screen locked/off on Android 12-16.
- *   2. WRITE_SETTINGS ("Modifier les paramètres système"): direct ITetheringConnector call without Shizuku where allowed.
- * - State detection: sticky/live WIFI_AP_STATE_CHANGED broadcast + NetworkInterface scan + Shizuku dumpsys.
- * - Shared data: /proc/net/dev (Shizuku) -> TrafficStats per-iface -> TrafficStats mobile data delta fallback.
+ *   1. Shizuku UserService (HubTetherUserService at UID 2000 calling Android's real TetheringManager.startTethering /
+ *      stopTethering + WifiManager.startTetheredHotspot fallback — proven on Android 11-16 even when locked/screen off).
+ *   2. Direct ShizukuBinderWrapper / WRITE_SETTINGS fallback (SilentTether).
+ * - State & stats: Shizuku UserService (dumpsys tethering + /proc/net/dev + ip neigh) when active, else
+ *   WIFI_AP_STATE_CHANGED broadcast + NetworkInterface + TrafficStats (per-iface -> 4G/5G delta fallback).
  */
 object Hotspot {
     data class Snapshot(
         val on: Boolean = false,
         val iface: String? = null,
-        val backend: Int = 0, // 0 = none, 1 = Shizuku Binder, 2 = WRITE_SETTINGS
+        val backend: Int = 0, // 0 = none, 1 = Shizuku UserService, 2 = WRITE_SETTINGS
         val shizuku: Boolean = false,
         val writeSettings: Boolean = false,
         val durSec: Long = 0,
@@ -105,7 +105,7 @@ object Hotspot {
                     apBroadcastOn = true
                     if (startedAt == 0L) {
                         startedAt = System.currentTimeMillis()
-                        baseIfaceBytes = ifaceBytes(activeIface(true))
+                        baseIfaceBytes = localIfaceBytes(activeIfaceLocal(true))
                         baseMobileBytes = mobileBytes()
                     }
                 } else if (st == 11) {
@@ -127,8 +127,6 @@ object Hotspot {
         }
     }
 
-    fun shizukuInstalled(): Boolean = runCatching { Shizuku.pingBinder() }.getOrDefault(false)
-
     fun shizukuReady(): Boolean = runCatching {
         Shizuku.pingBinder() && Shizuku.checkSelfPermission() == android.content.pm.PackageManager.PERMISSION_GRANTED
     }.getOrDefault(false)
@@ -141,23 +139,6 @@ object Hotspot {
         }
     }
 
-    fun sh(cmd: String): String? {
-        if (!shizukuReady()) return null
-        return runCatching {
-            val m = Shizuku::class.java.getDeclaredMethod(
-                "newProcess",
-                Array<String>::class.java,
-                Array<String>::class.java,
-                String::class.java,
-            ).apply { isAccessible = true }
-            val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as Process
-            val out = p.inputStream.bufferedReader().readText()
-            p.waitFor()
-            out
-        }.onFailure { Log.w(TAG, "sh($cmd): $it") }.getOrNull()
-    }
-
-    /** 1 = Shizuku Binder (best, Android 12-16 screen-off), 2 = WRITE_SETTINGS only, 0 = none. */
     fun backend(ctx: Context): Int = when {
         shizukuReady() -> 1
         SilentTether.canWriteSettings(ctx) -> 2
@@ -178,7 +159,7 @@ object Hotspot {
         }
     }
 
-    private fun activeIface(allowWlan0Gateway: Boolean): String? {
+    private fun activeIfaceLocal(allowWlan0Gateway: Boolean): String? {
         runCatching {
             val en = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
             var wlan0Fallback: String? = null
@@ -199,19 +180,12 @@ object Hotspot {
             }
             if (wlan0Fallback != null) return wlan0Fallback
         }
-        sh("ip -o link show")?.lineSequence()?.forEach { l ->
-            val parts = l.split(':')
-            if (parts.size >= 3) {
-                val name = parts[1].trim().substringBefore('@')
-                if (IFACE_RE.matches(name) && ("state UP" in l || "LOWER_UP" in l)) return name
-            }
-        }
         return null
     }
 
-    private fun isOn(ctx: Context): Pair<Boolean, String?> {
+    private fun isOnLocal(ctx: Context): Pair<Boolean, String?> {
         val sticky = stickyApState(ctx)
-        val iface = activeIface(sticky == true)
+        val iface = activeIfaceLocal(sticky == true)
         if (iface != null) return true to iface
         if (sticky == true) return true to null
         val wmOn = runCatching {
@@ -220,23 +194,11 @@ object Hotspot {
             m.invoke(wm) as Boolean
         }.getOrDefault(false)
         if (wmOn) return true to null
-        val dump = sh("dumpsys wifi | grep -i -m5 'SoftAp\\|mWifiApState'")
-        if (dump != null && ("WIFI_AP_STATE_ENABLED" in dump || "Started" in dump)) return true to null
         return false to null
     }
 
-    private fun ifaceBytes(iface: String?): Long {
+    private fun localIfaceBytes(iface: String?): Long {
         val candidates = if (iface != null) listOf(iface) else listOf("ap0", "swlan0", "softap0", "wlan2", "wlan1", "ap_br_wlan2", "ap_br_wlan1")
-        sh("cat /proc/net/dev")?.lineSequence()?.forEach { l ->
-            if (':' !in l) return@forEach
-            val name = l.substringBefore(':').trim()
-            if (name in candidates || (iface == null && IFACE_RE.matches(name))) {
-                val f = l.substringAfter(':').trim().split(Regex("\\s+"))
-                val rx = f.getOrNull(0)?.toLongOrNull() ?: 0L
-                val tx = f.getOrNull(8)?.toLongOrNull() ?: 0L
-                if (rx + tx > 0) return rx + tx
-            }
-        }
         for (name in candidates) {
             val rx = runCatching { TrafficStats.getRxBytes(name) }.getOrDefault(-1L)
             val tx = runCatching { TrafficStats.getTxBytes(name) }.getOrDefault(-1L)
@@ -273,53 +235,69 @@ object Hotspot {
         }
     }
 
-    /** Silent, screen-off toggle using Shizuku Binder first, then WRITE_SETTINGS direct Binder. */
+    /** Silent, screen-off toggle using Shizuku UserService (real TetheringManager) -> Shizuku Binder -> WRITE_SETTINGS. */
     suspend fun toggle(ctx: Context, mode: Int) = withContext(Dispatchers.IO) {
-        val (on, _) = isOn(ctx)
+        val cur = refreshLocal(ctx)
         val want = when (mode) {
             0 -> false
             1 -> true
-            else -> !on
+            else -> !cur.on
         }
-        if (want == on) {
-            snapshot.value = snapshot.value.copy(lastInfo = if (on) "Déjà actif" else "Déjà coupé")
+        if (want == cur.on) {
+            snapshot.value = snapshot.value.copy(lastInfo = if (cur.on) "Déjà actif" else "Déjà coupé")
             return@withContext
         }
 
         val errors = mutableListOf<String>()
 
-        // 1. Shizuku Binder (ITetheringConnector via ShizukuBinderWrapper) — silent, works screen-off on Android 12-16!
+        // 1. Shizuku UserService (runs real Android TetheringManager inside UID 2000 shell process!)
         if (shizukuReady()) {
-            val res = SilentTether.setHotspot(ctx, want, useShizuku = true)
-            DevLog.log(ctx, "SilentTether(shizuku, want=$want) -> ok=${res.ok} code=${res.code} ${res.detail}")
-            if (res.ok) {
-                delay(900)
+            val (ok, detail) = if (want) TetherUserClient.startHotspot() else TetherUserClient.stopHotspot()
+            DevLog.log(ctx, "UserService(want=$want) -> ok=$ok $detail")
+            if (ok) {
+                delay(1200)
                 startedAt = if (want) System.currentTimeMillis() else 0L
-                baseIfaceBytes = if (want) ifaceBytes(activeIface(true)) else 0L
+                baseIfaceBytes = 0L
                 baseMobileBytes = if (want) mobileBytes() else 0L
-                snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé en veille (Shizuku Binder)" else "Coupé en veille (Shizuku Binder)")
+                snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé en veille (Shizuku)" else "Coupé en veille (Shizuku)")
+                refreshLocal(ctx)
                 return@withContext
             }
-            errors += "Shizuku: ${res.detail}"
+            errors += "UserSvc: $detail"
+
+            // 2. Fallback: ShizukuBinderWrapper raw transact
+            val bRes = SilentTether.setHotspot(ctx, want, useShizuku = true)
+            DevLog.log(ctx, "SilentTether(shizuku, want=$want) -> ok=${bRes.ok} ${bRes.detail}")
+            if (bRes.ok) {
+                delay(1000)
+                startedAt = if (want) System.currentTimeMillis() else 0L
+                baseIfaceBytes = 0L
+                baseMobileBytes = if (want) mobileBytes() else 0L
+                snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé (Binder)" else "Coupé (Binder)")
+                refreshLocal(ctx)
+                return@withContext
+            }
+            errors += "Binder: ${bRes.detail}"
         }
 
-        // 2. Direct WRITE_SETTINGS Binder (no Shizuku needed on devices that accept WRITE_SETTINGS)
+        // 3. Direct WRITE_SETTINGS Binder (when Shizuku isn't active)
         if (SilentTether.canWriteSettings(ctx)) {
-            val res = SilentTether.setHotspot(ctx, want, useShizuku = false)
-            DevLog.log(ctx, "SilentTether(writeSettings, want=$want) -> ok=${res.ok} code=${res.code} ${res.detail}")
-            if (res.ok) {
-                delay(900)
+            val wRes = SilentTether.setHotspot(ctx, want, useShizuku = false)
+            DevLog.log(ctx, "SilentTether(writeSettings, want=$want) -> ok=${wRes.ok} ${wRes.detail}")
+            if (wRes.ok) {
+                delay(1000)
                 startedAt = if (want) System.currentTimeMillis() else 0L
-                baseIfaceBytes = if (want) ifaceBytes(activeIface(true)) else 0L
+                baseIfaceBytes = 0L
                 baseMobileBytes = if (want) mobileBytes() else 0L
-                snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé en veille (Paramètres système)" else "Coupé en veille (Paramètres système)")
+                snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé (Param. système)" else "Coupé (Param. système)")
+                refreshLocal(ctx)
                 return@withContext
             }
-            errors += "Paramètres système: ${res.detail}"
+            errors += "Param. système: ${wRes.detail}"
         }
 
         val msg = if (errors.isEmpty()) {
-            "Autorisez 'Modifier paramètres système' et Shizuku dans CMF Hub"
+            "Démarrez Shizuku et autorisez-le dans CMF Hub"
         } else {
             errors.joinToString(" | ")
         }
@@ -328,43 +306,39 @@ object Hotspot {
         notifyNeedPermission(ctx, msg)
     }
 
-    fun clients(iface: String?): List<Client> {
-        val now = System.currentTimeMillis()
-        val raw = sh("ip neigh show") ?: runCatching { java.io.File("/proc/net/arp").readText() }.getOrNull() ?: return emptyList()
-        val list = mutableListOf<Client>()
+    private fun localClients(iface: String?): List<Pair<String, String>> {
+        val raw = runCatching { java.io.File("/proc/net/arp").readText() }.getOrNull() ?: return emptyList()
+        val out = mutableListOf<Pair<String, String>>()
         for (line in raw.lineSequence()) {
             val l = line.trim()
-            if ("lladdr" in l) {
-                val f = l.split(Regex("\\s+"))
-                val devIdx = f.indexOf("dev")
-                val llIdx = f.indexOf("lladdr")
-                if (devIdx < 0 || llIdx < 0 || devIdx + 1 >= f.size || llIdx + 1 >= f.size) continue
-                val dev = f[devIdx + 1]
-                val matchDev = if (iface != null) dev == iface else IFACE_RE.matches(dev)
-                if (!matchDev || "FAILED" in l || "INCOMPLETE" in l) continue
-                list += Client(f[llIdx + 1], f[0], 0)
-            } else if (l.startsWith("192.") || l.startsWith("10.") || l.startsWith("172.")) {
+            if (l.startsWith("192.") || l.startsWith("10.") || l.startsWith("172.")) {
                 val f = l.split(Regex("\\s+"))
                 if (f.size >= 6 && f[2] != "0x0" && (if (iface != null) f[5] == iface else IFACE_RE.matches(f[5]))) {
-                    list += Client(f[3], f[0], 0)
+                    out += f[3].lowercase() to f[0]
                 }
             }
         }
-        val macs = list.map { it.mac }.toSet()
-        seen.keys.retainAll(macs)
-        return list.map { c ->
-            val t = seen.getOrPut(c.mac) { now }
-            Client(c.mac, c.ip, (now - t) / 1000)
-        }
+        return out
     }
 
-    fun refreshLocal(ctx: Context): Snapshot {
+    suspend fun refreshLocal(ctx: Context): Snapshot = withContext(Dispatchers.IO) {
         registerReceiver(ctx)
         val p = prefs(ctx)
-        val (on, iface) = isOn(ctx)
+        val shiz = shizukuReady()
+        val net = if (shiz) TetherUserClient.readStats() else null
+
+        val (localOn, localIface) = isOnLocal(ctx)
+        val on = (net?.on == true) || localOn
+        val iface = net?.iface ?: localIface
+
+        val curIfBytes = if (on) {
+            val nb = net?.bytes ?: 0L
+            if (nb > 0L) nb else localIfaceBytes(iface)
+        } else 0L
+
         if (on && startedAt == 0L) {
             startedAt = System.currentTimeMillis()
-            baseIfaceBytes = ifaceBytes(iface)
+            baseIfaceBytes = curIfBytes
             baseMobileBytes = mobileBytes()
         }
         if (!on) {
@@ -372,14 +346,14 @@ object Hotspot {
             baseIfaceBytes = 0L
             baseMobileBytes = 0L
         }
+
         val dur = if (on) (System.currentTimeMillis() - startedAt) / 1000 else 0L
         var kb = 0L
         var src = ""
         if (on) {
-            val curIf = ifaceBytes(iface)
-            if (curIf > baseIfaceBytes && curIf > 0L) {
-                kb = (curIf - baseIfaceBytes) / 1024L
-                src = iface ?: "iface"
+            if (curIfBytes > 0L && curIfBytes >= baseIfaceBytes) {
+                kb = (curIfBytes - baseIfaceBytes) / 1024L
+                src = iface ?: "ap"
             } else {
                 val curMob = mobileBytes()
                 if (curMob >= baseMobileBytes) {
@@ -388,16 +362,26 @@ object Hotspot {
                 }
             }
         }
+
+        val now = System.currentTimeMillis()
+        val rawClients = if (on) (net?.clients ?: localClients(iface)) else emptyList()
+        val macs = rawClients.map { it.first }.toSet()
+        seen.keys.retainAll(macs)
+        val cl = rawClients.map { (mac, ip) ->
+            val t = seen.getOrPut(mac) { now }
+            Client(mac, ip, (now - t) / 1000)
+        }
+
         val limKb = p.getLong("limit_mb", 0) * 1024
         val limSec = p.getLong("limit_min", 0) * 60
         val over = on && ((limKb > 0 && kb >= limKb) || (limSec > 0 && dur >= limSec))
         alert = if (over) 1 else 0
-        val cl = if (on) clients(iface) else emptyList()
+
         val snap = Snapshot(
             on = on,
             iface = iface,
             backend = backend(ctx),
-            shizuku = shizukuReady(),
+            shizuku = shiz,
             writeSettings = SilentTether.canWriteSettings(ctx),
             durSec = dur,
             sharedKb = kb,
@@ -406,11 +390,11 @@ object Hotspot {
             lastInfo = snapshot.value.lastInfo,
         )
         snapshot.value = snap
-        return snap
+        snap
     }
 
     suspend fun report(ctx: Context, s: KSession) {
-        val snap = withContext(Dispatchers.IO) { refreshLocal(ctx) }
+        val snap = refreshLocal(ctx)
         val p = prefs(ctx)
         val limKb = p.getLong("limit_mb", 0) * 1024
         val limSec = p.getLong("limit_min", 0) * 60

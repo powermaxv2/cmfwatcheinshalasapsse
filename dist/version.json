@@ -1,7 +1,7 @@
 {
-  "versionCode": 5,
-  "versionName": "0.5.0",
-  "watchVersion": 5,
-  "notes": "v5 : hotspot silencieux écran éteint (Shizuku Binder + Paramètres système), UI montre native stock CMF, menu de mise à jour intégré.",
+  "versionCode": 6,
+  "versionName": "0.6.0",
+  "watchVersion": 6,
+  "notes": "v6 : correction saturation audio (DSP complet Watch Pro 2 + filtre anti-aliasing + pré-buffer 48 blocs), fluidité montre (fin du flood LVGL), hotspot silencieux via Shizuku UserService (vrai TetheringManager Android 11-16).",
   "apkUrl": "https://raw.githubusercontent.com/powermaxv2/cmfwatcheinshalasapsse/main/dist/cmf-hub.apk"
 }

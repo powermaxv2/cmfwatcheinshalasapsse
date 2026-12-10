@@ -105,51 +105,62 @@ object HubService {
         var fmt = ex.getTrackFormat(ti)
         val codec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
         codec.configure(fmt, null, null, 0); codec.start()
-        val enc = Adpcm(); val pcm = ShortArray(240); var np = 0
+        val enc = Adpcm(); val dsp = SpeakerDsp(10667.0); val pcm = ShortArray(240); var np = 0
         var seq = 0; var sent = 0
-        var rate = 44100; var ch = 2
-        var phase = 0.0; var last = 0.0; var hp = 0.0; var hpPrev = 0.0
+        var rate = runCatching { fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) }.getOrDefault(44100)
+        var ch = runCatching { fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }.getOrDefault(2).coerceAtLeast(1)
+        var phase = 0.0; var last = 0.0
         val info = MediaCodec.BufferInfo(); var eos = false; var done = false
         suspend fun emit(v: Double) {
-            // high-pass ~160 Hz (the watch speaker cannot play it) then a soft ceiling
-            hp = 0.9 * (hp + v - hpPrev); hpPrev = v
-            val y = Math.tanh(hp / 20000.0) * 16000.0
-            pcm[np++] = y.toInt().toShort()
+            pcm[np++] = dsp.process(v)
             if (np == 240) {
                 np = 0
-                while (currentCoroutineContext().isActive && (paused || ((sent - consumed) and 0xFFFF) >= 20)) delay(15)
+                while (currentCoroutineContext().isActive && (paused || ((sent - consumed) and 0xFFFF) >= 40)) delay(8)
                 s.out(Hub.frame(Hub.ADPCM, Hub.u16(seq++), enc.encode(pcm, 0, 240)))
                 sent = seq and 0xFFFF
             }
         }
         val step = 10667.0
-        while (!done && currentCoroutineContext().isActive) {
-            if (!eos) {
-                val i = codec.dequeueInputBuffer(5000)
-                if (i >= 0) {
-                    val n = ex.readSampleData(codec.getInputBuffer(i)!!, 0)
-                    if (n < 0) { codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); eos = true }
-                    else { codec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
+        try {
+            while (!done && currentCoroutineContext().isActive) {
+                if (!eos) {
+                    val i = codec.dequeueInputBuffer(5000)
+                    if (i >= 0) {
+                        val n = ex.readSampleData(codec.getInputBuffer(i)!!, 0)
+                        if (n < 0) { codec.queueInputBuffer(i, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); eos = true }
+                        else { codec.queueInputBuffer(i, 0, n, ex.sampleTime, 0); ex.advance() }
+                    }
+                }
+                val o = codec.dequeueOutputBuffer(info, 5000)
+                if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    fmt = codec.outputFormat
+                    rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                    ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+                } else if (o >= 0) {
+                    if (info.size > 0) {
+                        val rawBuf = codec.getOutputBuffer(o)!!.duplicate()
+                        rawBuf.position(info.offset)
+                        rawBuf.limit(info.offset + info.size)
+                        val sb = rawBuf.order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                        val frames = sb.remaining() / ch
+                        val ratio = rate / step
+                        for (f in 0 until frames) {
+                            var sum = 0.0
+                            for (c in 0 until ch) sum += sb.get(f * ch + c).toDouble()
+                            val v = dsp.preFilter(sum / ch, rate)
+                            while (phase < 1.0) { emit(last + (v - last) * phase); phase += ratio }
+                            phase -= 1.0; last = v
+                        }
+                    }
+                    codec.releaseOutputBuffer(o, false)
+                    if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) done = true
                 }
             }
-            val o = codec.dequeueOutputBuffer(info, 5000)
-            if (o == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) { fmt = codec.outputFormat; rate = fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE); ch = fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) }
-            else if (o >= 0) {
-                val sb = codec.getOutputBuffer(o)!!.order(java.nio.ByteOrder.LITTLE_ENDIAN).asShortBuffer()
-                val frames = info.size / 2 / ch
-                val ratio = rate / step
-                for (f in 0 until frames) {
-                    var sum = 0; for (c in 0 until ch) sum += sb.get(f * ch + c)
-                    val v = sum.toDouble() / ch
-                    // linear interpolation between the previous and this input sample
-                    while (phase < 1.0) { emit(last + (v - last) * phase); phase += ratio }
-                    phase -= 1.0; last = v
-                }
-                codec.releaseOutputBuffer(o, false)
-                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) done = true
-            }
+        } finally {
+            runCatching { codec.stop() }
+            runCatching { codec.release() }
+            runCatching { ex.release() }
         }
-        codec.stop(); codec.release(); ex.release()
         while (currentCoroutineContext().isActive && ((sent - consumed) and 0xFFFF) > 0) delay(100) // let the watch play the tail
         s.out(Hub.frame(Hub.CLOSE)); s.out(Hub.frame(Hub.STATE, byteArrayOf(0)))
         current = -1

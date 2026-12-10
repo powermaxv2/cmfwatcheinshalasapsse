@@ -32,7 +32,9 @@ mod device {
     const PANEL: u16 = 0x2124;
     const GREEN: u16 = rgb(60, 220, 110);
 
-    const RING: usize = 24;
+    const RING: usize = 48;
+    const PRIME_FIRST: usize = 24;
+    const PRIME_AGAIN: usize = 16;
     const BLOCK_MAX: usize = 126;
     const WBUF: usize = 16 * 123;
     const MAX_REC_BYTES: u32 = 1_200_000; // about 5 minutes of 8 kHz ADPCM
@@ -77,7 +79,6 @@ mod device {
         titles: [[u8; 28]; 8],
         title_len: [u8; 8],
         list_n: u8,
-        sel_row: u8,
         list_off: u16,
         list_total: u16,
         state: u8, // 0 stopped, 1 playing, 2 paused
@@ -85,6 +86,8 @@ mod device {
         playing_len: u8,
         volume: u8,
         audio_open: bool,
+        audio_primed: bool,
+        audio_started: bool,
         closing: bool,
         head: usize,
         tail: usize,
@@ -117,7 +120,6 @@ mod device {
         tx_last_ack: u32,
         tx_retries: u8,
         // hotspot
-        hs_view: u8,
         hs_known: bool,
         hs_on: bool,
         hs_backend: u8,
@@ -150,14 +152,15 @@ mod device {
             titles: [[0; 28]; 8],
             title_len: [0; 8],
             list_n: 0,
-            sel_row: 0,
             list_off: 0,
             list_total: 0,
             state: 0,
             playing_title: [0; 40],
             playing_len: 0,
-            volume: 60,
+            volume: 55,
             audio_open: false,
+            audio_primed: false,
+            audio_started: false,
             closing: false,
             head: 0,
             tail: 0,
@@ -188,7 +191,6 @@ mod device {
             tx_end_sent: false,
             tx_last_ack: 0,
             tx_retries: 0,
-            hs_view: 0,
             hs_known: false,
             hs_on: false,
             hs_backend: 0,
@@ -225,8 +227,10 @@ mod device {
 
         fn on_msg(&mut self, m: &[u8]) {
             let Some((cmd, b)) = parse(m) else { return };
-            self.phone_heard = true;
-            self.dirty = true;
+            if !self.phone_heard {
+                self.phone_heard = true;
+                self.dirty = true;
+            }
             match cmd {
                 ITEM => {
                     if let (Some(idx), Some(total)) = (u16le(b, 0), u16le(b, 2)) {
@@ -269,21 +273,37 @@ mod device {
                 REC_ACK => self.on_ack(b),
                 HS_STATE => {
                     if b.len() >= 20 {
-                        self.hs_known = true;
-                        self.hs_on = b[0] != 0;
-                        self.hs_backend = b[1];
-                        self.hs_n = b[2];
-                        self.hs_dur = u32le(b, 3).unwrap_or(0);
-                        self.hs_kb = u32le(b, 7).unwrap_or(0);
-                        self.hs_limit_kb = u32le(b, 11).unwrap_or(0);
+                        let on = b[0] != 0;
+                        let backend = b[1];
+                        let n = b[2];
+                        let dur = u32le(b, 3).unwrap_or(0);
+                        let kb = u32le(b, 7).unwrap_or(0);
+                        let lim = u32le(b, 11).unwrap_or(0);
                         let alert = b[19];
+                        let changed = !self.hs_known
+                            || on != self.hs_on
+                            || backend != self.hs_backend
+                            || n != self.hs_n
+                            || dur != self.hs_dur
+                            || kb != self.hs_kb
+                            || lim != self.hs_limit_kb
+                            || alert != self.hs_alert;
+                        self.hs_known = true;
+                        self.hs_on = on;
+                        self.hs_backend = backend;
+                        self.hs_n = n;
+                        self.hs_dur = dur;
+                        self.hs_kb = kb;
+                        self.hs_limit_kb = lim;
                         if alert != 0 && self.hs_alert == 0 {
                             self.api.vibrate(500, HZ);
                             self.vib_off = Some(self.api.now().wrapping_add(300));
                         }
                         self.hs_alert = alert;
-                        self.client_n = 0;
-                        self.dirty = true;
+                        self.client_n = self.client_n.min(n as usize);
+                        if changed {
+                            self.dirty = true;
+                        }
                     }
                 }
                 HS_CLIENT => {
@@ -320,6 +340,8 @@ mod device {
                 self.api.audio_close();
             }
             self.audio_open = false;
+            self.audio_primed = false;
+            self.audio_started = false;
             self.closing = false;
             self.head = 0;
             self.tail = 0;
@@ -367,22 +389,38 @@ mod device {
             if !self.audio_open {
                 return;
             }
-            for _ in 0..8 {
-                if self.up_pos >= self.up_len {
-                    if self.count == 0 {
+            if !self.audio_primed {
+                let need = if self.audio_started { PRIME_AGAIN } else { PRIME_FIRST };
+                if self.count >= need || (self.closing && self.count > 0) {
+                    self.audio_primed = true;
+                    self.audio_started = true;
+                }
+            }
+            if self.audio_primed {
+                for _ in 0..12 {
+                    if self.up_pos >= self.up_len {
+                        if self.count == 0 {
+                            if !self.closing {
+                                self.audio_primed = false;
+                            }
+                            break;
+                        }
+                        self.decode_next();
+                        continue;
+                    }
+                    let n = self.api.audio_write(&st!(UP)[self.up_pos..self.up_len]);
+                    if n <= 0 {
                         break;
                     }
-                    self.decode_next();
-                    continue;
+                    let take = (n as usize) & !1;
+                    if take == 0 {
+                        break;
+                    }
+                    self.up_pos = (self.up_pos + take).min(self.up_len);
                 }
-                let n = self.api.audio_write(&st!(UP)[self.up_pos..self.up_len]);
-                if n <= 0 {
-                    break;
-                }
-                self.up_pos += n as usize;
             }
             let now = self.api.now();
-            if self.since_credit >= 4 || now.wrapping_sub(self.last_credit) > 250 {
+            if self.since_credit >= 4 || now.wrapping_sub(self.last_credit) > 150 {
                 let c = self.consumed.to_le_bytes();
                 if self.send(CREDIT, &[c[0], c[1], (RING - self.count) as u8]) {
                     self.since_credit = 0;
@@ -1031,8 +1069,7 @@ mod device {
         app.start_tx();
         let mut was_hs_alert = false;
         loop {
-            let busy = app.audio_open || app.recording || app.tx_id != 0;
-            let mut wait: i32 = if busy { 30 } else { 400 };
+            let mut wait: i32 = if app.audio_open { 8 } else if app.recording || app.tx_id != 0 { 30 } else { 350 };
             if let Some(t) = app.vib_off {
                 wait = wait.min(t.wrapping_sub(api.now()) as i32).max(0);
             }
@@ -1098,8 +1135,8 @@ mod device {
                 app.send(HS_REQ, &[0]);
                 app.hs_last_req = now;
             }
-            let period = if app.recording { 200 } else { 1000 };
-            let tick = (app.recording || app.tab == 2 || app.tx_id != 0) && now.wrapping_sub(app.last_draw) > period;
+            let period = if app.recording { 250 } else { 500 };
+            let tick = (app.recording || app.tx_id != 0) && now.wrapping_sub(app.last_draw) > period;
             if app.dirty || tick {
                 app.draw();
             }
