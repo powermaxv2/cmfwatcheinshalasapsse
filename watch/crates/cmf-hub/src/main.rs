@@ -73,6 +73,7 @@ mod device {
         titles: [[u8; 24]; 4],
         title_len: [u8; 4],
         list_n: u8,
+        sel_row: u8,
         list_off: u16,
         list_total: u16,
         state: u8, // 0 stopped, 1 playing, 2 paused
@@ -112,6 +113,7 @@ mod device {
         tx_last_ack: u32,
         tx_retries: u8,
         // hotspot
+        hs_view: u8,
         hs_known: bool,
         hs_on: bool,
         hs_backend: u8,
@@ -140,6 +142,7 @@ mod device {
             titles: [[0; 24]; 4],
             title_len: [0; 4],
             list_n: 0,
+            sel_row: 0,
             list_off: 0,
             list_total: 0,
             state: 0,
@@ -177,6 +180,7 @@ mod device {
             tx_end_sent: false,
             tx_last_ack: 0,
             tx_retries: 0,
+            hs_view: 0,
             hs_known: false,
             hs_on: false,
             hs_backend: 0,
@@ -659,16 +663,71 @@ mod device {
             }
         }
 
+        fn switch_tab(&mut self, t: u8) {
+            self.tab = t % 3;
+            self.scroll = 0;
+            self.hs_view = 0;
+            if self.tab == 0 && self.list_n == 0 {
+                self.send(LIST_REQ, &self.list_off.to_le_bytes());
+            }
+            if self.tab == 2 {
+                self.send(HS_REQ, &[0]);
+                self.hs_last_req = self.api.now();
+            }
+            self.dirty = true;
+        }
+
         fn crown(&mut self, d: i16) {
+            if d == 0 {
+                return;
+            }
             match self.tab {
                 0 if self.state != 0 => {
-                    self.volume = (i16::from(self.volume) + d * 4).clamp(0, 100) as u8;
+                    self.volume = (i16::from(self.volume) + d * 5).clamp(0, 100) as u8;
                     self.dirty = true;
                 }
+                0 => {
+                    if self.list_n == 0 {
+                        if d > 0 { self.switch_tab(1); } else { self.switch_tab(2); }
+                        return;
+                    }
+                    let vis = (self.list_n as i16).min(3);
+                    let next = i16::from(self.sel_row) + if d > 0 { 1 } else { -1 };
+                    if next >= vis {
+                        if self.list_off + 3 < self.list_total {
+                            self.sel_row = 0;
+                            self.page(self.list_off + 3);
+                        }
+                    } else if next < 0 {
+                        if self.list_off >= 3 {
+                            self.sel_row = 2;
+                            self.page(self.list_off - 3);
+                        }
+                    } else {
+                        self.sel_row = next as u8;
+                        self.dirty = true;
+                    }
+                }
+                1 if !self.recording => {
+                    if d > 0 { self.switch_tab(2); } else { self.switch_tab(0); }
+                }
                 2 => {
-                    let max = self.client_n.saturating_sub(3);
-                    self.scroll = (self.scroll as i32 + i32::from(d)).clamp(0, max as i32) as usize;
-                    self.dirty = true;
+                    if self.hs_view == 0 {
+                        if d > 0 && self.hs_on {
+                            self.hs_view = 1;
+                            self.scroll = 0;
+                            self.dirty = true;
+                        } else if d < 0 {
+                            self.switch_tab(1);
+                        }
+                    } else if d < 0 && self.scroll == 0 {
+                        self.hs_view = 0;
+                        self.dirty = true;
+                    } else {
+                        let max = self.client_n.saturating_sub(2);
+                        self.scroll = (self.scroll as i32 + if d > 0 { 1 } else { -1 }).clamp(0, max as i32) as usize;
+                        self.dirty = true;
+                    }
                 }
                 _ => {}
             }
@@ -676,24 +735,12 @@ mod device {
 
         fn on_action(&mut self, a: Action) {
             match a {
-                Action::Tab(t) if t != self.tab => {
-                    self.tab = t;
-                    self.scroll = 0;
-                    if t == 0 && self.list_n == 0 {
-                        self.send(LIST_REQ, &self.list_off.to_le_bytes());
-                    }
-                    if t == 2 {
-                        self.send(HS_REQ, &[0]);
-                        self.hs_last_req = self.api.now();
-                    }
-                    self.dirty = true;
-                }
+                Action::NextTab => self.switch_tab(self.tab + 1),
                 Action::PlayRow(i) if i < self.list_n as usize => {
+                    self.sel_row = i as u8;
                     let idx = self.list_off + i as u16;
                     self.send(PLAY, &idx.to_le_bytes());
                 }
-                Action::PrevPage if self.list_off >= 4 => self.page(self.list_off - 4),
-                Action::NextPage if self.list_off + 4 < self.list_total => self.page(self.list_off + 4),
                 Action::PrevTrack => { self.send(CTRL, &[CTRL_PREV]); }
                 Action::PlayPause => { self.send(CTRL, &[CTRL_PAUSE]); }
                 Action::NextTrack => { self.send(CTRL, &[CTRL_NEXT]); }
@@ -709,7 +756,19 @@ mod device {
                     self.start_tx();
                     self.dirty = true;
                 }
-                Action::HsToggle => { self.send(HS_TOGGLE, &[2]); }
+                Action::HsToggle => {
+                    self.send(HS_TOGGLE, &[2]);
+                    self.hs_last_req = self.api.now();
+                }
+                Action::HsClients => {
+                    self.hs_view = 1;
+                    self.scroll = 0;
+                    self.dirty = true;
+                }
+                Action::HsBack => {
+                    self.hs_view = 0;
+                    self.dirty = true;
+                }
                 _ => {}
             }
         }
@@ -721,7 +780,6 @@ mod device {
                     str_of(&self.titles[0], self.title_len[0]),
                     str_of(&self.titles[1], self.title_len[1]),
                     str_of(&self.titles[2], self.title_len[2]),
-                    str_of(&self.titles[3], self.title_len[3]),
                 ];
                 let playing = str_of(&self.playing_title, self.playing_len);
                 let mut cli_pairs = [("", 0u32); 2];
@@ -748,7 +806,8 @@ mod device {
                     tab: self.tab,
                     status: self.status,
                     titles: &titles,
-                    list_n: self.list_n,
+                    list_n: self.list_n.min(3),
+                    sel_row: self.sel_row.min(2),
                     list_off: self.list_off,
                     list_total: self.list_total,
                     state: self.state,
@@ -760,8 +819,10 @@ mod device {
                     memos_n: self.index.n,
                     tx_active: self.tx_id != 0,
                     tx_pct,
+                    hs_view: self.hs_view,
                     hs_known: self.hs_known,
                     hs_on: self.hs_on,
+                    hs_backend: self.hs_backend,
                     hs_n: self.hs_n,
                     hs_dur: self.hs_dur,
                     hs_kb: self.hs_kb,

@@ -1,4 +1,4 @@
-// Native LVGL UI for CMF Hub (Nothing / CMF Watch Pro 2 aesthetic, 466x466 round AMOLED).
+// Native LVGL UI v3 for CMF Hub (spacious Nothing/CMF Watch Pro 2 layout + full crown control).
 #![cfg(any(target_os = "none", wp2_sim))]
 
 use crate::logic::{clock, duration, size, Text};
@@ -27,10 +27,8 @@ const CLICKED: i16 = 7; // LV_EVENT_CLICKED
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Action {
-    Tab(u8),
+    NextTab,
     PlayRow(usize),
-    PrevPage,
-    NextPage,
     PrevTrack,
     PlayPause,
     NextTrack,
@@ -38,14 +36,17 @@ pub enum Action {
     RecToggle,
     RecSync,
     HsToggle,
+    HsClients,
+    HsBack,
 }
 
 pub struct View<'a> {
     pub tab: u8,
     pub status: &'a str,
-    // music
-    pub titles: &'a [&'a str; 4],
+    // music (3 spacious rows per page; sel_row highlighted by crown)
+    pub titles: &'a [&'a str; 3],
     pub list_n: u8,
+    pub sel_row: u8,
     pub list_off: u16,
     pub list_total: u16,
     pub state: u8,
@@ -58,9 +59,11 @@ pub struct View<'a> {
     pub memos_n: u8,
     pub tx_active: bool,
     pub tx_pct: u8,
-    // hotspot
+    // hotspot (2 spacious sub-views navigated by crown)
+    pub hs_view: u8, // 0 = main stats + big toggle, 1 = clients
     pub hs_known: bool,
     pub hs_on: bool,
+    pub hs_backend: u8,
     pub hs_n: u8,
     pub hs_dur: u32,
     pub hs_kb: u32,
@@ -73,23 +76,22 @@ pub struct View<'a> {
 pub struct Ui {
     lv: Lv,
     b: Batch,
-    // top segmented tab bar
-    tab_btn: [Obj; 3],
-    tab_lbl: [Obj; 3],
+    // spacious top header (tap anywhere to switch tab)
+    hdr_btn: Obj,
+    hdr_dots: [Obj; 3],
+    hdr_lbl: Obj,
     // 3 full-screen pages
     page: [Obj; 3],
-    // page 0: music list
+    // page 0: music list (3 big cards)
     m_list: Obj,
-    m_row: [Obj; 4],
-    m_row_lbl: [Obj; 4],
+    m_row: [Obj; 3],
+    m_row_dot: [Obj; 3],
+    m_row_lbl: [Obj; 3],
     m_empty: Obj,
-    m_prev_pg: Obj,
-    m_next_pg: Obj,
     m_pg_lbl: Obj,
     // page 0: now playing
     m_play: Obj,
     m_vol_arc: Obj,
-    m_badge_lbl: Obj,
     m_title_lbl: Obj,
     m_prev_tr: Obj,
     m_pp_btn: Obj,
@@ -106,17 +108,24 @@ pub struct Ui {
     r_sync_btn: Obj,
     r_sync_lbl: Obj,
     r_hint_lbl: Obj,
-    // page 2: hotspot
-    h_btn: Obj,
-    h_btn_lbl: Obj,
+    // page 2: hotspot main view
+    h_main: Obj,
     h_dur_val: Obj,
     h_kb_val: Obj,
     h_bar: Obj,
+    h_btn: Obj,
+    h_btn_lbl: Obj,
+    h_sub_lbl: Obj,
+    h_cli_btn: Obj,
+    h_cli_btn_lbl: Obj,
+    // page 2: hotspot clients view
+    h_cli: Obj,
     h_cli_hdr: Obj,
     h_cli_row: [Obj; 2],
     h_cli_name: [Obj; 2],
     h_cli_dur: [Obj; 2],
     h_empty: Obj,
+    h_back_btn: Obj,
     // toast
     toast: Obj,
 }
@@ -124,7 +133,6 @@ pub struct Ui {
 impl Ui {
     pub fn new(lv: Lv) -> Option<Self> {
         let mut b = Batch::new()?;
-        // Open each stock font in its own batch (required by loader spec).
         for (slot, font) in [
             (F_BODY as u8, StockFont::F24M),
             (F_TITLE as u8, StockFont::F32M),
@@ -139,7 +147,6 @@ impl Ui {
         let _ = b.style(ROOT, Prop::TextColor, 0, WHITE);
         let _ = b.submit(&lv);
 
-        // Full-screen pages (created before the tab bar so the tab bar stays on top).
         let mut page = [ROOT; 3];
         for p in &mut page {
             *p = panel(&mut b, ROOT, 466, 466, 0, 0, 0);
@@ -147,61 +154,51 @@ impl Ui {
         }
         let _ = b.submit(&lv);
 
-        // ---- Page 0: Music ----
+        // ---- Page 0: Music List (3 huge cards) ----
         let m_list = panel(&mut b, page[0], 466, 466, 0, 0, 0);
         let _ = b.align(m_list, Align::Center, 0, 0);
-        let sub = label(&mut b, m_list, "HAUT-PARLEUR", F_SMALL, ACCENT);
-        let _ = b.align(sub, Align::TopMid, 0, 78);
 
-        let mut m_row = [ROOT; 4];
-        let mut m_row_lbl = [ROOT; 4];
-        for i in 0..4 {
-            let r = pill_btn(&mut b, m_list, 344, 54, 22, CARD, CARD_PRESS);
-            let _ = b.align(r, Align::TopMid, 0, 106 + 60 * i as i16);
-            let dot = panel(&mut b, r, 10, 10, CIRCLE, ACCENT, 255);
-            let _ = b.align(dot, Align::LeftMid, 18, 0);
+        let mut m_row = [ROOT; 3];
+        let mut m_row_dot = [ROOT; 3];
+        let mut m_row_lbl = [ROOT; 3];
+        for i in 0..3 {
+            let r = pill_btn(&mut b, m_list, 352, 82, 28, CARD, CARD_PRESS);
+            let _ = b.align(r, Align::TopMid, 0, 94 + 92 * i as i16);
+            let dot = panel(&mut b, r, 12, 12, CIRCLE, ACCENT, 255);
+            let _ = b.align(dot, Align::LeftMid, 22, 0);
             let l = label(&mut b, r, "", F_BODY, WHITE);
-            let _ = b.size(l, 286, 30);
+            let _ = b.size(l, 286, 32);
             let _ = b.long_mode(l, LongMode::Dot);
-            let _ = b.align(l, Align::LeftMid, 38, 0);
+            let _ = b.align(l, Align::LeftMid, 46, 0);
             m_row[i] = r;
+            m_row_dot[i] = dot;
             m_row_lbl[i] = l;
             if b.bytes().len() > 1300 {
                 let _ = b.submit(&lv);
             }
         }
 
-        let m_empty = panel(&mut b, m_list, 320, 104, 28, CARD, 255);
-        let _ = b.align(m_empty, Align::Center, 0, 10);
-        let e1 = label(&mut b, m_empty, "Aucune musique", F_BODY, WHITE);
-        let _ = b.align(e1, Align::TopMid, 0, 22);
-        let e2 = label(&mut b, m_empty, "Ouvre CMF Hub sur le tel", F_SMALL, GREY);
-        let _ = b.align(e2, Align::BottomMid, 0, -22);
-
-        let m_prev_pg = pill_btn(&mut b, m_list, 72, 42, CIRCLE, CARD, CARD_PRESS);
-        let _ = b.align(m_prev_pg, Align::BottomMid, -84, -26);
-        let pl = label(&mut b, m_prev_pg, "<", F_BODY, WHITE);
-        let _ = b.align(pl, Align::Center, 0, 0);
+        let m_empty = panel(&mut b, m_list, 330, 126, 32, CARD, 255);
+        let _ = b.align(m_empty, Align::Center, 0, 12);
+        let e1 = label(&mut b, m_empty, "Aucune musique", F_TITLE, WHITE);
+        let _ = b.align(e1, Align::TopMid, 0, 26);
+        let e2 = label(&mut b, m_empty, "Ouvre CMF Hub sur tel", F_SMALL, GREY);
+        let _ = b.align(e2, Align::BottomMid, 0, -24);
 
         let m_pg_lbl = label(&mut b, m_list, "", F_SMALL, GREY);
-        let _ = b.align(m_pg_lbl, Align::BottomMid, 0, -37);
-
-        let m_next_pg = pill_btn(&mut b, m_list, 72, 42, CIRCLE, CARD, CARD_PRESS);
-        let _ = b.align(m_next_pg, Align::BottomMid, 84, -26);
-        let nl = label(&mut b, m_next_pg, ">", F_BODY, WHITE);
-        let _ = b.align(nl, Align::Center, 0, 0);
+        let _ = b.align(m_pg_lbl, Align::BottomMid, 0, -34);
         let _ = b.submit(&lv);
 
-        // Page 0: Now Playing
+        // ---- Page 0: Now Playing (bezel volume arc + huge transport buttons) ----
         let m_play = panel(&mut b, page[0], 466, 466, 0, 0, 0);
         let _ = b.align(m_play, Align::Center, 0, 0);
 
         let m_vol_arc = b.create(Class::Arc, m_play).ok()?;
-        let _ = b.size(m_vol_arc, 444, 444);
+        let _ = b.size(m_vol_arc, 446, 446);
         let _ = b.align(m_vol_arc, Align::Center, 0, 0);
         let _ = b.angles(m_vol_arc, 135, 45, 0);
-        let _ = b.style(m_vol_arc, Prop::ArcWidth, 0, 7);
-        let _ = b.style(m_vol_arc, Prop::ArcWidth, INDICATOR, 7);
+        let _ = b.style(m_vol_arc, Prop::ArcWidth, 0, 8);
+        let _ = b.style(m_vol_arc, Prop::ArcWidth, INDICATOR, 8);
         let _ = b.style(m_vol_arc, Prop::ArcRounded, 0, 1);
         let _ = b.style(m_vol_arc, Prop::ArcRounded, INDICATOR, 1);
         let _ = b.style(m_vol_arc, Prop::ArcColor, 0, DIM);
@@ -210,53 +207,48 @@ impl Ui {
         let _ = b.style(m_vol_arc, Prop::Opa, KNOB, 0);
         let _ = b.flags(m_vol_arc, &[], &[Flag::Clickable, Flag::Scrollable]);
 
-        let badge = panel(&mut b, m_play, 134, 28, CIRCLE, CARD, 255);
-        let _ = b.align(badge, Align::TopMid, 0, 86);
-        let m_badge_lbl = label(&mut b, badge, "LECTURE", F_SMALL, ACCENT);
-        let _ = b.align(m_badge_lbl, Align::Center, 0, 0);
-
         let m_title_lbl = label(&mut b, m_play, "", F_TITLE, WHITE);
         let _ = b.size(m_title_lbl, 330, 42);
         let _ = b.style(m_title_lbl, Prop::TextAlign, 0, 2);
         let _ = b.long_mode(m_title_lbl, LongMode::ScrollCircular);
-        let _ = b.align(m_title_lbl, Align::TopMid, 0, 128);
+        let _ = b.align(m_title_lbl, Align::TopMid, 0, 102);
 
-        let m_prev_tr = pill_btn(&mut b, m_play, 74, 74, CIRCLE, CARD, CARD_PRESS);
-        let _ = b.align(m_prev_tr, Align::Center, -108, 16);
+        let m_prev_tr = pill_btn(&mut b, m_play, 84, 84, CIRCLE, CARD, CARD_PRESS);
+        let _ = b.align(m_prev_tr, Align::Center, -120, 8);
         let l = label(&mut b, m_prev_tr, "<<", F_BODY, WHITE);
         let _ = b.align(l, Align::Center, 0, 0);
 
-        let m_pp_btn = pill_btn(&mut b, m_play, 108, 108, CIRCLE, ACCENT, CARD_PRESS);
-        let _ = b.align(m_pp_btn, Align::Center, 0, 16);
+        let m_pp_btn = pill_btn(&mut b, m_play, 122, 122, CIRCLE, ACCENT, CARD_PRESS);
+        let _ = b.align(m_pp_btn, Align::Center, 0, 8);
         let m_pp_lbl = label(&mut b, m_pp_btn, "||", F_TITLE, WHITE);
         let _ = b.align(m_pp_lbl, Align::Center, 0, 0);
 
-        let m_next_tr = pill_btn(&mut b, m_play, 74, 74, CIRCLE, CARD, CARD_PRESS);
-        let _ = b.align(m_next_tr, Align::Center, 108, 16);
+        let m_next_tr = pill_btn(&mut b, m_play, 84, 84, CIRCLE, CARD, CARD_PRESS);
+        let _ = b.align(m_next_tr, Align::Center, 120, 8);
         let l = label(&mut b, m_next_tr, ">>", F_BODY, WHITE);
         let _ = b.align(l, Align::Center, 0, 0);
 
-        let m_vol_lbl = label(&mut b, m_play, "VOL 60%", F_SMALL, GREY);
-        let _ = b.align(m_vol_lbl, Align::BottomMid, 0, -82);
+        let m_vol_lbl = label(&mut b, m_play, "VOL 60% · Molette", F_SMALL, GREY);
+        let _ = b.align(m_vol_lbl, Align::BottomMid, 0, -90);
 
-        let m_stop_btn = pill_btn(&mut b, m_play, 138, 42, CIRCLE, CARD, CARD_PRESS);
-        let _ = b.style(m_stop_btn, Prop::BorderWidth, 0, 1);
+        let m_stop_btn = pill_btn(&mut b, m_play, 180, 50, CIRCLE, CARD, CARD_PRESS);
+        let _ = b.style(m_stop_btn, Prop::BorderWidth, 0, 2);
         let _ = b.style(m_stop_btn, Prop::BorderColor, 0, RED);
-        let _ = b.align(m_stop_btn, Align::BottomMid, 0, -28);
-        let l = label(&mut b, m_stop_btn, "ARRETER", F_SMALL, RED);
+        let _ = b.align(m_stop_btn, Align::BottomMid, 0, -30);
+        let l = label(&mut b, m_stop_btn, "ARRETER", F_BODY, RED);
         let _ = b.align(l, Align::Center, 0, 0);
         let _ = b.submit(&lv);
 
-        // ---- Page 1: Dictaphone ----
+        // ---- Page 1: Dictaphone (huge 166px REC circle + level ring) ----
         let r_time_lbl = label(&mut b, page[1], "0:00", F_HERO, WHITE);
         let _ = b.align(r_time_lbl, Align::TopMid, 0, 82);
 
         let r_arc = b.create(Class::Arc, page[1]).ok()?;
-        let _ = b.size(r_arc, 198, 198);
-        let _ = b.align(r_arc, Align::Center, 0, 18);
+        let _ = b.size(r_arc, 214, 214);
+        let _ = b.align(r_arc, Align::Center, 0, 20);
         let _ = b.angles(r_arc, 0, 360, 270);
-        let _ = b.style(r_arc, Prop::ArcWidth, 0, 9);
-        let _ = b.style(r_arc, Prop::ArcWidth, INDICATOR, 9);
+        let _ = b.style(r_arc, Prop::ArcWidth, 0, 10);
+        let _ = b.style(r_arc, Prop::ArcWidth, INDICATOR, 10);
         let _ = b.style(r_arc, Prop::ArcRounded, 0, 1);
         let _ = b.style(r_arc, Prop::ArcRounded, INDICATOR, 1);
         let _ = b.style(r_arc, Prop::ArcColor, 0, CARD_PRESS);
@@ -265,15 +257,15 @@ impl Ui {
         let _ = b.style(r_arc, Prop::Opa, KNOB, 0);
         let _ = b.flags(r_arc, &[], &[Flag::Clickable, Flag::Scrollable]);
 
-        let r_btn = pill_btn(&mut b, page[1], 150, 150, CIRCLE, RED_DARK, CARD_PRESS);
+        let r_btn = pill_btn(&mut b, page[1], 166, 166, CIRCLE, RED_DARK, CARD_PRESS);
         let _ = b.style(r_btn, Prop::BorderWidth, 0, 4);
         let _ = b.style(r_btn, Prop::BorderColor, 0, RED);
-        let _ = b.align(r_btn, Align::Center, 0, 18);
+        let _ = b.align(r_btn, Align::Center, 0, 20);
         let r_btn_lbl = label(&mut b, r_btn, "REC", F_TITLE, WHITE);
         let _ = b.align(r_btn_lbl, Align::Center, 0, 0);
 
         let r_bar = b.create(Class::Bar, page[1]).ok()?;
-        let _ = b.size(r_bar, 210, 8);
+        let _ = b.size(r_bar, 220, 8);
         let _ = b.align(r_bar, Align::BottomMid, 0, -68);
         let _ = b.style(r_bar, Prop::Radius, 0, CIRCLE);
         let _ = b.style(r_bar, Prop::Radius, INDICATOR, CIRCLE);
@@ -282,46 +274,42 @@ impl Ui {
         let _ = b.style(r_bar, Prop::BgColor, INDICATOR, ACCENT);
         let _ = b.style(r_bar, Prop::BgOpa, INDICATOR, 255);
 
-        let r_sync_btn = pill_btn(&mut b, page[1], 190, 42, CIRCLE, CARD, CARD_PRESS);
-        let _ = b.style(r_sync_btn, Prop::BorderWidth, 0, 1);
+        let r_sync_btn = pill_btn(&mut b, page[1], 224, 50, CIRCLE, CARD, CARD_PRESS);
+        let _ = b.style(r_sync_btn, Prop::BorderWidth, 0, 2);
         let _ = b.style(r_sync_btn, Prop::BorderColor, 0, ACCENT);
         let _ = b.align(r_sync_btn, Align::BottomMid, 0, -26);
-        let r_sync_lbl = label(&mut b, r_sync_btn, "Envoyer", F_SMALL, ACCENT);
+        let r_sync_lbl = label(&mut b, r_sync_btn, "Envoyer", F_BODY, ACCENT);
         let _ = b.align(r_sync_lbl, Align::Center, 0, 0);
 
-        let r_hint_lbl = label(&mut b, page[1], "Pret · 5 min max", F_SMALL, GREY);
-        let _ = b.align(r_hint_lbl, Align::BottomMid, 0, -36);
+        let r_hint_lbl = label(&mut b, page[1], "Pret · Molette onglet", F_SMALL, GREY);
+        let _ = b.align(r_hint_lbl, Align::BottomMid, 0, -34);
         let _ = b.submit(&lv);
 
-        // ---- Page 2: Hotspot ----
-        let h_btn = pill_btn(&mut b, page[2], 260, 58, CIRCLE, CARD, CARD_PRESS);
-        let _ = b.style(h_btn, Prop::BorderWidth, 0, 2);
-        let _ = b.style(h_btn, Prop::BorderColor, 0, ACCENT);
-        let _ = b.align(h_btn, Align::TopMid, 0, 86);
-        let h_btn_lbl = label(&mut b, h_btn, "LANCER HOTSPOT", F_BODY, WHITE);
-        let _ = b.align(h_btn_lbl, Align::Center, 0, 0);
+        // ---- Page 2: Hotspot Main View (2 huge stat cards + 1 huge toggle button) ----
+        let h_main = panel(&mut b, page[2], 466, 466, 0, 0, 0);
+        let _ = b.align(h_main, Align::Center, 0, 0);
 
-        let c1 = panel(&mut b, page[2], 162, 82, 24, CARD, 255);
+        let c1 = panel(&mut b, h_main, 168, 102, 28, CARD, 255);
         let _ = b.style(c1, Prop::BorderWidth, 0, 1);
         let _ = b.style(c1, Prop::BorderColor, 0, BORDER);
-        let _ = b.align(c1, Align::TopMid, -86, 158);
+        let _ = b.align(c1, Align::TopMid, -88, 96);
         let l = label(&mut b, c1, "DUREE", F_SMALL, GREY);
-        let _ = b.align(l, Align::TopMid, 0, 12);
+        let _ = b.align(l, Align::TopMid, 0, 14);
         let h_dur_val = label(&mut b, c1, "--", F_TITLE, WHITE);
-        let _ = b.align(h_dur_val, Align::BottomMid, 0, -10);
+        let _ = b.align(h_dur_val, Align::BottomMid, 0, -14);
 
-        let c2 = panel(&mut b, page[2], 162, 82, 24, CARD, 255);
+        let c2 = panel(&mut b, h_main, 168, 102, 28, CARD, 255);
         let _ = b.style(c2, Prop::BorderWidth, 0, 1);
         let _ = b.style(c2, Prop::BorderColor, 0, BORDER);
-        let _ = b.align(c2, Align::TopMid, 86, 158);
+        let _ = b.align(c2, Align::TopMid, 88, 96);
         let l = label(&mut b, c2, "PARTAGE", F_SMALL, GREY);
-        let _ = b.align(l, Align::TopMid, 0, 12);
+        let _ = b.align(l, Align::TopMid, 0, 14);
         let h_kb_val = label(&mut b, c2, "--", F_TITLE, ACCENT);
-        let _ = b.align(h_kb_val, Align::BottomMid, 0, -10);
+        let _ = b.align(h_kb_val, Align::BottomMid, 0, -14);
 
-        let h_bar = b.create(Class::Bar, page[2]).ok()?;
+        let h_bar = b.create(Class::Bar, h_main).ok()?;
         let _ = b.size(h_bar, 290, 6);
-        let _ = b.align(h_bar, Align::TopMid, 0, 248);
+        let _ = b.align(h_bar, Align::TopMid, 0, 208);
         let _ = b.style(h_bar, Prop::Radius, 0, CIRCLE);
         let _ = b.style(h_bar, Prop::Radius, INDICATOR, CIRCLE);
         let _ = b.style(h_bar, Prop::BgColor, 0, CARD_PRESS);
@@ -329,69 +317,91 @@ impl Ui {
         let _ = b.style(h_bar, Prop::BgColor, INDICATOR, ACCENT);
         let _ = b.style(h_bar, Prop::BgOpa, INDICATOR, 255);
 
-        let h_cli_hdr = label(&mut b, page[2], "APPAREILS", F_SMALL, GREY);
-        let _ = b.align(h_cli_hdr, Align::TopMid, 0, 264);
+        let h_btn = pill_btn(&mut b, h_main, 304, 84, CIRCLE, CARD, CARD_PRESS);
+        let _ = b.style(h_btn, Prop::BorderWidth, 0, 3);
+        let _ = b.style(h_btn, Prop::BorderColor, 0, ACCENT);
+        let _ = b.align(h_btn, Align::TopMid, 0, 226);
+        let h_btn_lbl = label(&mut b, h_btn, "LANCER", F_TITLE, WHITE);
+        let _ = b.align(h_btn_lbl, Align::Center, 0, 0);
+
+        let h_sub_lbl = label(&mut b, h_main, "", F_SMALL, GREY);
+        let _ = b.align(h_sub_lbl, Align::TopMid, 0, 320);
+
+        let h_cli_btn = pill_btn(&mut b, h_main, 232, 46, CIRCLE, CARD, CARD_PRESS);
+        let _ = b.align(h_cli_btn, Align::BottomMid, 0, -28);
+        let h_cli_btn_lbl = label(&mut b, h_cli_btn, "Appareils · Molette", F_SMALL, ACCENT);
+        let _ = b.align(h_cli_btn_lbl, Align::Center, 0, 0);
+        let _ = b.submit(&lv);
+
+        // ---- Page 2: Hotspot Clients Sub-view (crown down) ----
+        let h_cli = panel(&mut b, page[2], 466, 466, 0, 0, 0);
+        let _ = b.align(h_cli, Align::Center, 0, 0);
+
+        let h_cli_hdr = label(&mut b, h_cli, "APPAREILS (0)", F_SMALL, ACCENT);
+        let _ = b.align(h_cli_hdr, Align::TopMid, 0, 92);
 
         let mut h_cli_row = [ROOT; 2];
         let mut h_cli_name = [ROOT; 2];
         let mut h_cli_dur = [ROOT; 2];
         for i in 0..2 {
-            let r = panel(&mut b, page[2], 314, 42, 21, CARD, 255);
-            let _ = b.align(r, Align::TopMid, 0, 292 + 48 * i as i16);
-            let n = label(&mut b, r, "", F_SMALL, WHITE);
-            let _ = b.size(n, 200, 24);
+            let r = panel(&mut b, h_cli, 344, 92, 28, CARD, 255);
+            let _ = b.style(r, Prop::BorderWidth, 0, 1);
+            let _ = b.style(r, Prop::BorderColor, 0, BORDER);
+            let _ = b.align(r, Align::TopMid, 0, 126 + 104 * i as i16);
+            let n = label(&mut b, r, "", F_BODY, WHITE);
+            let _ = b.size(n, 300, 32);
             let _ = b.long_mode(n, LongMode::Dot);
-            let _ = b.align(n, Align::LeftMid, 16, 0);
-            let d = label(&mut b, r, "", F_SMALL, ACCENT);
-            let _ = b.align(d, Align::RightMid, -16, 0);
+            let _ = b.align(n, Align::TopLeft, 22, 16);
+            let d = label(&mut b, r, "", F_BODY, ACCENT);
+            let _ = b.align(d, Align::BottomLeft, 22, -14);
             h_cli_row[i] = r;
             h_cli_name[i] = n;
             h_cli_dur[i] = d;
         }
 
-        let h_empty = label(&mut b, page[2], "En attente du tel...", F_SMALL, GREY);
-        let _ = b.align(h_empty, Align::TopMid, 0, 310);
+        let h_empty = label(&mut b, h_cli, "Aucun appareil", F_BODY, GREY);
+        let _ = b.align(h_empty, Align::Center, 0, 0);
+
+        let h_back_btn = pill_btn(&mut b, h_cli, 190, 48, CIRCLE, CARD, CARD_PRESS);
+        let _ = b.align(h_back_btn, Align::BottomMid, 0, -28);
+        let bl = label(&mut b, h_back_btn, "RETOUR", F_BODY, WHITE);
+        let _ = b.align(bl, Align::Center, 0, 0);
         let _ = b.submit(&lv);
 
-        // ---- Top Segmented Pill Tab Bar ----
-        let bar = panel(&mut b, ROOT, 276, 44, CIRCLE, CARD, 255);
-        let _ = b.style(bar, Prop::BorderWidth, 0, 1);
-        let _ = b.style(bar, Prop::BorderColor, 0, BORDER);
-        let _ = b.align(bar, Align::TopMid, 0, 24);
+        // ---- Wide Top Header (tap anywhere in 260x66 zone to cycle tabs) ----
+        let hdr_btn = pill_btn(&mut b, ROOT, 260, 66, 24, 0, CARD_PRESS);
+        let _ = b.style(hdr_btn, Prop::BgOpa, 0, 0);
+        let _ = b.align(hdr_btn, Align::TopMid, 0, 14);
 
-        let names = ["MUS", "REC", "NET"];
-        let xs = [-88i16, 0, 88];
-        let mut tab_btn = [ROOT; 3];
-        let mut tab_lbl = [ROOT; 3];
+        let dxs = [-18i16, 0, 18];
+        let mut hdr_dots = [ROOT; 3];
         for i in 0..3 {
-            let tb = pill_btn(&mut b, bar, 86, 34, CIRCLE, ACCENT, CARD_PRESS);
-            let _ = b.align(tb, Align::Center, xs[i], 0);
-            let tl = label(&mut b, tb, names[i], F_SMALL, WHITE);
-            let _ = b.align(tl, Align::Center, 0, 0);
-            tab_btn[i] = tb;
-            tab_lbl[i] = tl;
+            let d = panel(&mut b, hdr_btn, 8, 6, CIRCLE, DIM, 255);
+            let _ = b.align(d, Align::TopMid, dxs[i], 8);
+            hdr_dots[i] = d;
         }
+        let hdr_lbl = label(&mut b, hdr_btn, "MUSIQUE", F_BODY, ACCENT);
+        let _ = b.align(hdr_lbl, Align::BottomMid, 0, -6);
 
         let toast = label(&mut b, ROOT, "", F_SMALL, RED);
-        let _ = b.align(toast, Align::BottomMid, 0, -6);
+        let _ = b.align(toast, Align::BottomMid, 0, -4);
         let _ = b.submit(&lv);
 
         Some(Ui {
             lv,
             b,
-            tab_btn,
-            tab_lbl,
+            hdr_btn,
+            hdr_dots,
+            hdr_lbl,
             page,
             m_list,
             m_row,
+            m_row_dot,
             m_row_lbl,
             m_empty,
-            m_prev_pg,
-            m_next_pg,
             m_pg_lbl,
             m_play,
             m_vol_arc,
-            m_badge_lbl,
             m_title_lbl,
             m_prev_tr,
             m_pp_btn,
@@ -407,16 +417,22 @@ impl Ui {
             r_sync_btn,
             r_sync_lbl,
             r_hint_lbl,
-            h_btn,
-            h_btn_lbl,
+            h_main,
             h_dur_val,
             h_kb_val,
             h_bar,
+            h_btn,
+            h_btn_lbl,
+            h_sub_lbl,
+            h_cli_btn,
+            h_cli_btn_lbl,
+            h_cli,
             h_cli_hdr,
             h_cli_row,
             h_cli_name,
             h_cli_dur,
             h_empty,
+            h_back_btn,
             toast,
         })
     }
@@ -425,21 +441,13 @@ impl Ui {
         if ev != CLICKED {
             return None;
         }
-        for i in 0..3 {
-            if handle == self.tab_btn[i].0 {
-                return Some(Action::Tab(i as u8));
-            }
+        if handle == self.hdr_btn.0 {
+            return Some(Action::NextTab);
         }
-        for i in 0..4 {
+        for i in 0..3 {
             if handle == self.m_row[i].0 {
                 return Some(Action::PlayRow(i));
             }
-        }
-        if handle == self.m_prev_pg.0 {
-            return Some(Action::PrevPage);
-        }
-        if handle == self.m_next_pg.0 {
-            return Some(Action::NextPage);
         }
         if handle == self.m_prev_tr.0 {
             return Some(Action::PrevTrack);
@@ -462,6 +470,12 @@ impl Ui {
         if handle == self.h_btn.0 {
             return Some(Action::HsToggle);
         }
+        if handle == self.h_cli_btn.0 {
+            return Some(Action::HsClients);
+        }
+        if handle == self.h_back_btn.0 {
+            return Some(Action::HsBack);
+        }
         None
     }
 
@@ -472,11 +486,12 @@ impl Ui {
     }
 
     pub fn sync(&mut self, v: &View<'_>) {
-        // Tabs + page visibility
+        let names = ["MUSIQUE", "MICRO", "HOTSPOT"];
+        let _ = self.b.text(self.hdr_lbl, names[v.tab.min(2) as usize]);
         for i in 0..3 {
             let on = i as u8 == v.tab;
-            let _ = self.b.style(self.tab_btn[i], Prop::BgOpa, 0, if on { 255 } else { 0 });
-            let _ = self.b.style(self.tab_lbl[i], Prop::TextColor, 0, if on { WHITE } else { GREY });
+            let _ = self.b.size(self.hdr_dots[i], if on { 20 } else { 6 }, 6);
+            let _ = self.b.style(self.hdr_dots[i], Prop::BgColor, 0, if on { ACCENT } else { DIM });
             set_visible(&mut self.b, self.page[i], on);
         }
         self.flush_if_needed();
@@ -502,34 +517,34 @@ impl Ui {
         if !playing {
             let empty = v.list_n == 0;
             set_visible(&mut self.b, self.m_empty, empty);
-            for i in 0..4 {
+            for i in 0..3 {
                 let show = i < v.list_n as usize;
                 set_visible(&mut self.b, self.m_row[i], show);
                 if show {
+                    let sel = i as u8 == v.sel_row;
+                    let _ = self.b.style(self.m_row[i], Prop::BorderWidth, 0, if sel { 2 } else { 0 });
+                    let _ = self.b.style(self.m_row[i], Prop::BorderColor, 0, ACCENT);
+                    let _ = self.b.style(self.m_row_dot[i], Prop::BgColor, 0, if sel { ACCENT } else { DIM });
                     let _ = self.b.text(self.m_row_lbl[i], v.titles[i]);
                 }
             }
-            let has_prev = v.list_off >= 4;
-            let has_next = v.list_off + 4 < v.list_total;
-            set_visible(&mut self.b, self.m_prev_pg, has_prev);
-            set_visible(&mut self.b, self.m_next_pg, has_next);
-            let mut pg = Text::<16>::new();
+            let mut pg = Text::<24>::new();
             if v.list_total > 0 {
-                pg.num(u32::from(v.list_off / 4 + 1));
+                let cur = (v.list_off + u16::from(v.sel_row) + 1).min(v.list_total);
+                pg.num(u32::from(cur));
                 pg.str("/");
-                pg.num(u32::from((v.list_total + 3) / 4));
+                pg.num(u32::from(v.list_total));
+                pg.str(" · Molette");
             }
             let _ = self.b.text(self.m_pg_lbl, pg.as_str());
         } else {
             let _ = self.b.value(self.m_vol_arc, i32::from(v.volume), false);
-            let _ = self.b.text(self.m_badge_lbl, if v.state == 2 { "PAUSE" } else { "LECTURE" });
-            let _ = self.b.style(self.m_badge_lbl, Prop::TextColor, 0, if v.state == 2 { GREY } else { GREEN });
             let _ = self.b.text(self.m_title_lbl, if v.playing.is_empty() { "Musique" } else { v.playing });
             let _ = self.b.text(self.m_pp_lbl, if v.state == 2 { ">" } else { "||" });
-            let mut vol = Text::<16>::new();
+            let mut vol = Text::<24>::new();
             vol.str("VOL ");
             vol.num(u32::from(v.volume));
-            vol.str("%");
+            vol.str("% · Molette");
             let _ = self.b.text(self.m_vol_lbl, vol.as_str());
         }
         self.flush_if_needed();
@@ -577,88 +592,96 @@ impl Ui {
             set_visible(&mut self.b, self.r_hint_lbl, true);
             let _ = self.b.text(
                 self.r_hint_lbl,
-                if v.recording { "Enregistrement..." } else { "Pret · 5 min max" },
+                if v.recording { "Enregistrement..." } else { "Pret · Molette onglet" },
             );
         }
         self.flush_if_needed();
     }
 
     fn sync_hotspot(&mut self, v: &View<'_>) {
-        if !v.hs_known {
-            let _ = self.b.style(self.h_btn, Prop::BgColor, 0, CARD);
-            let _ = self.b.style(self.h_btn, Prop::BorderWidth, 0, 2);
-            let _ = self.b.style(self.h_btn, Prop::BorderColor, 0, DIM);
-            let _ = self.b.text(self.h_btn_lbl, "HOTSPOT");
-            let _ = self.b.text(self.h_dur_val, "--");
-            let _ = self.b.text(self.h_kb_val, "--");
-            set_visible(&mut self.b, self.h_bar, false);
-            let _ = self.b.text(self.h_cli_hdr, "APPAREILS");
-            for i in 0..2 {
-                set_visible(&mut self.b, self.h_cli_row[i], false);
+        let show_cli = v.hs_view != 0;
+        set_visible(&mut self.b, self.h_main, !show_cli);
+        set_visible(&mut self.b, self.h_cli, show_cli);
+
+        if !show_cli {
+            if !v.hs_known {
+                let _ = self.b.text(self.h_dur_val, "--");
+                let _ = self.b.text(self.h_kb_val, "--");
+                set_visible(&mut self.b, self.h_bar, false);
+                let _ = self.b.style(self.h_btn, Prop::BgColor, 0, CARD);
+                let _ = self.b.style(self.h_btn, Prop::BorderWidth, 0, 2);
+                let _ = self.b.style(self.h_btn, Prop::BorderColor, 0, DIM);
+                let _ = self.b.text(self.h_btn_lbl, "HOTSPOT");
+                let _ = self.b.text(self.h_sub_lbl, "En attente du tel...");
+                set_visible(&mut self.b, self.h_cli_btn, false);
+                return;
             }
-            set_visible(&mut self.b, self.h_empty, true);
-            let _ = self.b.text(self.h_empty, "En attente du tel...");
-            return;
-        }
+            if v.hs_on {
+                let mut d = Text::<16>::new();
+                duration(&mut d, v.hs_dur);
+                let _ = self.b.text(self.h_dur_val, d.as_str());
+                let mut k = Text::<16>::new();
+                size(&mut k, v.hs_kb);
+                let _ = self.b.text(self.h_kb_val, k.as_str());
+            } else {
+                let _ = self.b.text(self.h_dur_val, "0s");
+                let _ = self.b.text(self.h_kb_val, "0 Mo");
+            }
 
-        if v.hs_alert != 0 {
-            let _ = self.b.style(self.h_btn, Prop::BgColor, 0, RED);
-            let _ = self.b.style(self.h_btn, Prop::BorderWidth, 0, 0);
-            let _ = self.b.text(self.h_btn_lbl, "SEUIL DEPASSE");
-        } else if v.hs_on {
-            let _ = self.b.style(self.h_btn, Prop::BgColor, 0, GREEN);
-            let _ = self.b.style(self.h_btn, Prop::BorderWidth, 0, 0);
-            let _ = self.b.text(self.h_btn_lbl, "ACTIF · COUPER");
-        } else {
-            let _ = self.b.style(self.h_btn, Prop::BgColor, 0, CARD);
-            let _ = self.b.style(self.h_btn, Prop::BorderWidth, 0, 2);
-            let _ = self.b.style(self.h_btn, Prop::BorderColor, 0, ACCENT);
-            let _ = self.b.text(self.h_btn_lbl, "LANCER HOTSPOT");
-        }
+            let show_bar = v.hs_on && v.hs_limit_kb > 0;
+            set_visible(&mut self.b, self.h_bar, show_bar);
+            if show_bar {
+                let pct = ((v.hs_kb * 100) / v.hs_limit_kb).min(100) as i32;
+                let _ = self.b.value(self.h_bar, pct, false);
+                let _ = self.b.style(self.h_bar, Prop::BgColor, INDICATOR, if v.hs_alert != 0 { RED } else { ACCENT });
+            }
 
-        if v.hs_on {
-            let mut d = Text::<16>::new();
-            duration(&mut d, v.hs_dur);
-            let _ = self.b.text(self.h_dur_val, d.as_str());
-            let mut k = Text::<16>::new();
-            size(&mut k, v.hs_kb);
-            let _ = self.b.text(self.h_kb_val, k.as_str());
-        } else {
-            let _ = self.b.text(self.h_dur_val, "0s");
-            let _ = self.b.text(self.h_kb_val, "0 Mo");
-        }
+            if v.hs_alert != 0 {
+                let _ = self.b.style(self.h_btn, Prop::BgColor, 0, RED);
+                let _ = self.b.style(self.h_btn, Prop::BorderWidth, 0, 0);
+                let _ = self.b.text(self.h_btn_lbl, "SEUIL DEPASSE");
+            } else if v.hs_on {
+                let _ = self.b.style(self.h_btn, Prop::BgColor, 0, GREEN);
+                let _ = self.b.style(self.h_btn, Prop::BorderWidth, 0, 0);
+                let _ = self.b.text(self.h_btn_lbl, "COUPER");
+            } else {
+                let _ = self.b.style(self.h_btn, Prop::BgColor, 0, CARD);
+                let _ = self.b.style(self.h_btn, Prop::BorderWidth, 0, 3);
+                let _ = self.b.style(self.h_btn, Prop::BorderColor, 0, ACCENT);
+                let _ = self.b.text(self.h_btn_lbl, "LANCER");
+            }
 
-        let show_bar = v.hs_on && v.hs_limit_kb > 0;
-        set_visible(&mut self.b, self.h_bar, show_bar);
-        if show_bar {
-            let pct = ((v.hs_kb * 100) / v.hs_limit_kb).min(100) as i32;
-            let _ = self.b.value(self.h_bar, pct, false);
-            let _ = self.b.style(self.h_bar, Prop::BgColor, INDICATOR, if v.hs_alert != 0 { RED } else { ACCENT });
-        }
-
-        let mut hdr = Text::<24>::new();
-        hdr.str("APPAREILS (");
-        hdr.num(u32::from(v.hs_n));
-        hdr.str(")");
-        let _ = self.b.text(self.h_cli_hdr, hdr.as_str());
-
-        let has_cli = v.hs_on && v.clients_shown > 0;
-        set_visible(&mut self.b, self.h_empty, !has_cli);
-        if !has_cli {
             let _ = self.b.text(
-                self.h_empty,
-                if v.hs_on { "Aucun appareil" } else { "Hotspot inactif" },
+                self.h_sub_lbl,
+                if v.hs_backend == 0 { "Sans Shizuku: reglages tel" } else { "" },
             );
-        }
-        for i in 0..2 {
-            let show = v.hs_on && i < v.clients_shown;
-            set_visible(&mut self.b, self.h_cli_row[i], show);
-            if show {
-                let (name, secs) = v.clients[i];
-                let _ = self.b.text(self.h_cli_name[i], name);
-                let mut cd = Text::<16>::new();
-                duration(&mut cd, secs);
-                let _ = self.b.text(self.h_cli_dur[i], cd.as_str());
+
+            set_visible(&mut self.b, self.h_cli_btn, v.hs_on);
+            if v.hs_on {
+                let mut cl = Text::<24>::new();
+                cl.num(u32::from(v.hs_n));
+                cl.str(" appareil(s) · Molette");
+                let _ = self.b.text(self.h_cli_btn_lbl, cl.as_str());
+            }
+        } else {
+            let mut hdr = Text::<24>::new();
+            hdr.str("APPAREILS (");
+            hdr.num(u32::from(v.hs_n));
+            hdr.str(")");
+            let _ = self.b.text(self.h_cli_hdr, hdr.as_str());
+
+            let has_cli = v.hs_on && v.clients_shown > 0;
+            set_visible(&mut self.b, self.h_empty, !has_cli);
+            for i in 0..2 {
+                let show = v.hs_on && i < v.clients_shown;
+                set_visible(&mut self.b, self.h_cli_row[i], show);
+                if show {
+                    let (name, secs) = v.clients[i];
+                    let _ = self.b.text(self.h_cli_name[i], name);
+                    let mut cd = Text::<16>::new();
+                    duration(&mut cd, secs);
+                    let _ = self.b.text(self.h_cli_dur[i], cd.as_str());
+                }
             }
         }
         self.flush_if_needed();

@@ -70,10 +70,17 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
 
         HorizontalDivider()
         Text("Point d'accès", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        var ready by remember { mutableStateOf(Hotspot.shizukuReady()) }
-        Text(if (ready) "Shizuku actif : la montre peut activer/couper le point d'accès et lire les stats."
-        else "Shizuku requis pour activer/couper le point d'accès depuis la montre (sinon la page des réglages s'ouvre).")
-        OutlinedButton({ Hotspot.requestShizuku(); ready = Hotspot.shizukuReady() }) { Text("Autoriser Shizuku") }
+        val snap by Hotspot.snapshot
+        LaunchedEffect(Unit) { kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Hotspot.refreshLocal(ctx) } }
+        Text(if (snap.shizuku) "Shizuku actif : contrôle ON/OFF + stats + appareils."
+        else if (Hotspot.shizukuInstalled()) "Shizuku détecté mais non autorisé : cliquez ci-dessous."
+        else "Shizuku inactif : les stats (durée / Mo) marchent quand même, mais ON/OFF ouvrira une notification réglages.")
+        Text("État : ${if (snap.on) "ACTIF (${snap.iface ?: "wifi"})" else "Inactif"} · ${snap.sharedKb / 1024} Mo · ${snap.clients.size} appareil(s)")
+        if (snap.lastInfo.isNotEmpty()) Text(snap.lastInfo)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton({ Hotspot.requestShizuku(); scope.launch(kotlinx.coroutines.Dispatchers.IO) { Hotspot.refreshLocal(ctx) } }) { Text("Autoriser Shizuku") }
+            OutlinedButton({ scope.launch { Hotspot.toggle(ctx, 2); kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { Hotspot.refreshLocal(ctx) } } }) { Text("Tester ON/OFF") }
+        }
         OutlinedTextField(limMb, { limMb = it.filter(Char::isDigit); prefs.edit().putLong("limit_mb", limMb.toLongOrNull() ?: 0).apply() },
             label = { Text("Alerte à partir de (Mo, 0 = aucune)") }, modifier = Modifier.fillMaxWidth())
         OutlinedTextField(limMin, { limMin = it.filter(Char::isDigit); prefs.edit().putLong("limit_min", limMin.toLongOrNull() ?: 0).apply() },
