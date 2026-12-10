@@ -1,0 +1,18 @@
+name: build
+on: [push, pull_request]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - uses: dtolnay/rust-toolchain@stable
+        with: { targets: thumbv7em-none-eabi, components: llvm-tools }
+      - run: python3 scripts/build_watch.py
+      - run: cp dist/cmf-hub.wp2app android/app/src/main/assets/
+      - run: ./gradlew testDebugUnitTest assembleDebug
+        working-directory: android
+      - run: cp android/app/build/outputs/apk/debug/app-debug.apk dist/cmf-hub.apk
+      - uses: actions/upload-artifact@v4
+        with: { name: cmf-hub, path: "dist/cmf-hub.*" }

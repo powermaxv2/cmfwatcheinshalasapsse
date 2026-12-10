@@ -1,0 +1,928 @@
+// CMF Hub: music on the watch speaker, voice memos sent to the phone, hotspot control. Phone side: android/.
+// Everything that needs the Api lives in `mod device`; `logic.rs` is pure and tested on the host.
+#![cfg_attr(any(target_os = "none", wp2_sim), no_main, cfg_attr(target_os = "none", no_std))]
+
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+mod logic;
+
+#[cfg(not(any(target_os = "none", wp2_sim)))]
+fn main() {}
+
+#[cfg(any(target_os = "none", wp2_sim))]
+mod device {
+    use crate::logic::*;
+    use cmf_wp2_app::adpcm;
+    use cmf_wp2_app::mic::Voice;
+    use cmf_wp2_app::{Api, BUTTON, CROWN, PAUSE, RESUME, TOUCH_DOWN};
+
+    cmf_wp2_app::entry!(main);
+    cmf_wp2_app::app_icon!();
+    cmf_wp2_app::app_features!(cmf_wp2_app::WIDGET);
+
+    const fn rgb(r: u32, g: u32, b: u32) -> u16 {
+        ((r >> 3) << 11 | (g >> 2) << 5 | b >> 3) as u16
+    }
+    const BG: u16 = 0x0000;
+    const FG: u16 = 0xFFFF;
+    const DIM: u16 = 0x8410;
+    const RED: u16 = rgb(255, 45, 45);
+    const PANEL: u16 = 0x2124;
+    const GREEN: u16 = rgb(60, 220, 110);
+
+    const RING: usize = 24;
+    const BLOCK_MAX: usize = 126;
+    const WBUF: usize = 16 * 123;
+    const MAX_REC_BYTES: u32 = 1_200_000; // about 5 minutes of 8 kHz ADPCM
+    const WINDOW: u32 = 16 * CHUNK as u32;
+    const HZ: u16 = 31;
+
+    static mut RING_DATA: [[u8; BLOCK_MAX]; RING] = [[0; BLOCK_MAX]; RING];
+    static mut RING_LEN: [u8; RING] = [0; RING];
+    static mut DEC: [u8; 512] = [0; 512];
+    static mut UP: [u8; 768] = [0; 768];
+    static mut MSG: [u8; 128] = [0; 128];
+    static mut OUT: [u8; 128] = [0; 128];
+    static mut SAMPLES: [i16; 240] = [0; 240];
+    static mut WRITE: [u8; WBUF] = [0; WBUF];
+    static mut CHUNKBUF: [u8; CHUNK] = [0; CHUNK];
+    static mut BLOB: [u8; INDEX_LEN] = [0; INDEX_LEN];
+
+    macro_rules! st {
+        ($n:ident) => {
+            unsafe { &mut *core::ptr::addr_of_mut!($n) }
+        };
+    }
+
+    #[derive(Clone, Copy)]
+    struct Client {
+        secs: u32,
+        len: u8,
+        name: [u8; 20],
+    }
+
+    struct App {
+        api: &'static Api,
+        tab: u8,
+        dirty: bool,
+        last_draw: u32,
+        status: &'static str,
+        // music
+        titles: [[u8; 24]; 4],
+        title_len: [u8; 4],
+        list_n: u8,
+        list_off: u16,
+        list_total: u16,
+        state: u8, // 0 stopped, 1 playing, 2 paused
+        playing_title: [u8; 40],
+        playing_len: u8,
+        volume: u8,
+        audio_open: bool,
+        closing: bool,
+        head: usize,
+        tail: usize,
+        count: usize,
+        up_len: usize,
+        up_pos: usize,
+        ups: Upsampler,
+        smooth: Smooth,
+        consumed: u16,
+        since_credit: u8,
+        last_credit: u32,
+        // recorder
+        recording: bool,
+        voice: Option<Voice>,
+        enc: adpcm::State,
+        ns: usize,
+        wn: usize,
+        rec_id: u16,
+        rec_bytes: u32,
+        rec_crc: u32,
+        rec_start: u32,
+        rec_level: i32,
+        index: Index,
+        tx_id: u16,
+        tx_off: u32,
+        tx_acked: u32,
+        tx_total: u32,
+        tx_crc: u32,
+        tx_end_sent: bool,
+        tx_last_ack: u32,
+        tx_retries: u8,
+        // hotspot
+        hs_known: bool,
+        hs_on: bool,
+        hs_backend: u8,
+        hs_n: u8,
+        hs_dur: u32,
+        hs_kb: u32,
+        hs_limit_kb: u32,
+        hs_alert: u8,
+        hs_last_req: u32,
+        clients: [Client; 8],
+        client_n: usize,
+        scroll: usize,
+        vib_off: Option<u32>,
+    }
+
+    static mut APP: Option<App> = None;
+
+    fn new_app(api: &'static Api) -> App {
+        App {
+            api,
+            tab: 0,
+            dirty: true,
+            last_draw: 0,
+            status: "",
+            titles: [[0; 24]; 4],
+            title_len: [0; 4],
+            list_n: 0,
+            list_off: 0,
+            list_total: 0,
+            state: 0,
+            playing_title: [0; 40],
+            playing_len: 0,
+            volume: 60,
+            audio_open: false,
+            closing: false,
+            head: 0,
+            tail: 0,
+            count: 0,
+            up_len: 0,
+            up_pos: 0,
+            ups: Upsampler::new(),
+            smooth: Smooth::new(),
+            consumed: 0,
+            since_credit: 0,
+            last_credit: 0,
+            recording: false,
+            voice: None,
+            enc: adpcm::State { predictor: 0, index: 0 },
+            ns: 0,
+            wn: 0,
+            rec_id: 0,
+            rec_bytes: 0,
+            rec_crc: 0,
+            rec_start: 0,
+            rec_level: 0,
+            index: Index::new(),
+            tx_id: 0,
+            tx_off: 0,
+            tx_acked: 0,
+            tx_total: 0,
+            tx_crc: 0,
+            tx_end_sent: false,
+            tx_last_ack: 0,
+            tx_retries: 0,
+            hs_known: false,
+            hs_on: false,
+            hs_backend: 0,
+            hs_n: 0,
+            hs_dur: 0,
+            hs_kb: 0,
+            hs_limit_kb: 0,
+            hs_alert: 0,
+            hs_last_req: 0,
+            clients: [Client { secs: 0, len: 0, name: [0; 20] }; 8],
+            client_n: 0,
+            scroll: 0,
+            vib_off: None,
+        }
+    }
+
+    fn put(dst: &mut [u8], src: &[u8]) -> u8 {
+        let n = src.len().min(dst.len());
+        dst[..n].copy_from_slice(&src[..n]);
+        n as u8
+    }
+
+    fn txt(b: &[u8]) -> &str {
+        core::str::from_utf8(b).unwrap_or("?")
+    }
+
+    impl App {
+        // ---------- phone link ----------
+        fn send(&self, cmd: u8, body: &[u8]) -> bool {
+            let out = st!(OUT);
+            let n = frame(out, cmd, body);
+            self.api.send(&out[..n]) >= 0
+        }
+
+        fn on_msg(&mut self, m: &[u8]) {
+            let Some((cmd, b)) = parse(m) else { return };
+            match cmd {
+                ITEM => {
+                    if let (Some(idx), Some(total)) = (u16le(b, 0), u16le(b, 2)) {
+                        let slot = (idx.wrapping_sub(self.list_off)) as usize;
+                        if slot < 4 {
+                            self.title_len[slot] = put(&mut self.titles[slot], &b[4..]);
+                            self.list_n = self.list_n.max(slot as u8 + 1);
+                        }
+                        self.list_total = total;
+                        self.dirty = true;
+                    }
+                }
+                OPEN => self.open_track(b),
+                ADPCM => {
+                    if b.len() > 2 && self.count < RING && self.audio_open {
+                        let blk = &b[2..];
+                        if blk.len() <= BLOCK_MAX {
+                            st!(RING_DATA)[self.head][..blk.len()].copy_from_slice(blk);
+                            st!(RING_LEN)[self.head] = blk.len() as u8;
+                            self.head = (self.head + 1) % RING;
+                            self.count += 1;
+                        }
+                    }
+                }
+                CLOSE => self.closing = true,
+                STATE => {
+                    if let Some(&s) = b.first() {
+                        self.state = s;
+                        if b.len() > 1 {
+                            self.playing_len = put(&mut self.playing_title, &b[1..]);
+                        }
+                        self.dirty = true;
+                    }
+                }
+                REC_ACK => self.on_ack(b),
+                HS_STATE => {
+                    if b.len() >= 20 {
+                        self.hs_known = true;
+                        self.hs_on = b[0] != 0;
+                        self.hs_backend = b[1];
+                        self.hs_n = b[2];
+                        self.hs_dur = u32le(b, 3).unwrap_or(0);
+                        self.hs_kb = u32le(b, 7).unwrap_or(0);
+                        self.hs_limit_kb = u32le(b, 11).unwrap_or(0);
+                        let alert = b[19];
+                        if alert != 0 && self.hs_alert == 0 {
+                            self.api.vibrate(500, HZ);
+                            self.vib_off = Some(self.api.now().wrapping_add(300));
+                        }
+                        self.hs_alert = alert;
+                        self.client_n = 0;
+                        self.dirty = true;
+                    }
+                }
+                HS_CLIENT => {
+                    if b.len() > 6 && (b[0] as usize) < 8 {
+                        let c = &mut self.clients[b[0] as usize];
+                        c.secs = u32le(b, 2).unwrap_or(0);
+                        c.len = put(&mut c.name, &b[6..]);
+                        self.client_n = self.client_n.max(b[0] as usize + 1);
+                        self.dirty = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // ---------- music ----------
+        fn open_track(&mut self, b: &[u8]) {
+            self.reset_audio();
+            if self.api.audio_open(16) < 0 {
+                self.status = "Haut-parleur indisponible";
+                self.send(CTRL, &[CTRL_STOP]);
+                return;
+            }
+            self.api.audio_volume(100);
+            self.audio_open = true;
+            self.state = 1;
+            self.playing_len = put(&mut self.playing_title, b.get(1..).unwrap_or(&[]));
+            self.status = "";
+            self.dirty = true;
+        }
+
+        fn reset_audio(&mut self) {
+            if self.audio_open {
+                self.api.audio_close();
+            }
+            self.audio_open = false;
+            self.closing = false;
+            self.head = 0;
+            self.tail = 0;
+            self.count = 0;
+            self.up_len = 0;
+            self.up_pos = 0;
+            self.ups = Upsampler::new();
+            self.smooth = Smooth::new();
+            self.consumed = 0;
+            self.since_credit = 0;
+        }
+
+        fn stop_music(&mut self) {
+            self.reset_audio();
+            self.state = 0;
+            self.dirty = true;
+        }
+
+        fn decode_next(&mut self) {
+            let len = st!(RING_LEN)[self.tail] as usize;
+            let dec = st!(DEC);
+            let n = adpcm::decode_block(&st!(RING_DATA)[self.tail][..len], dec);
+            self.tail = (self.tail + 1) % RING;
+            self.count -= 1;
+            self.consumed = self.consumed.wrapping_add(1);
+            self.since_credit += 1;
+            let gain = gain_q15(self.volume);
+            let up = st!(UP);
+            let mut w = 0usize;
+            let (ups, smooth) = (&mut self.ups, &mut self.smooth);
+            for s in dec[..n].chunks_exact(2) {
+                ups.push(i16::from_le_bytes([s[0], s[1]]), |o| {
+                    if w + 2 <= up.len() {
+                        let v = apply_gain(smooth.run(o), gain);
+                        up[w..w + 2].copy_from_slice(&v.to_le_bytes());
+                        w += 2;
+                    }
+                });
+            }
+            self.up_len = w;
+            self.up_pos = 0;
+        }
+
+        fn audio_step(&mut self) {
+            if !self.audio_open {
+                return;
+            }
+            for _ in 0..8 {
+                if self.up_pos >= self.up_len {
+                    if self.count == 0 {
+                        break;
+                    }
+                    self.decode_next();
+                    continue;
+                }
+                let n = self.api.audio_write(&st!(UP)[self.up_pos..self.up_len]);
+                if n <= 0 {
+                    break;
+                }
+                self.up_pos += n as usize;
+            }
+            let now = self.api.now();
+            if self.since_credit >= 4 || now.wrapping_sub(self.last_credit) > 250 {
+                let c = self.consumed.to_le_bytes();
+                if self.send(CREDIT, &[c[0], c[1], (RING - self.count) as u8]) {
+                    self.since_credit = 0;
+                    self.last_credit = now;
+                }
+            }
+            if self.closing && self.count == 0 && self.up_pos >= self.up_len && self.api.audio_queued() <= 0 {
+                self.stop_music();
+                self.send(LIST_REQ, &self.list_off.to_le_bytes());
+            }
+        }
+
+        // ---------- recorder ----------
+        fn start_recording(&mut self) {
+            if self.index.n as usize >= MAX_MEMOS {
+                self.status = "Trop de vocaux en attente";
+                self.dirty = true;
+                return;
+            }
+            if self.state != 0 {
+                self.send(CTRL, &[CTRL_STOP]);
+                self.stop_music();
+            }
+            let (voice, rc) = Voice::start(self.api);
+            if rc < 0 {
+                self.status = "Micro indisponible";
+                self.dirty = true;
+                return;
+            }
+            self.rec_id = self.index.next_id;
+            self.api.file_delete(rec_name(self.rec_id).as_str());
+            self.voice = Some(voice);
+            self.enc = adpcm::State { predictor: 0, index: 0 };
+            self.ns = 0;
+            self.wn = 0;
+            self.rec_bytes = 0;
+            self.rec_crc = 0;
+            self.rec_start = self.api.now();
+            self.recording = true;
+            self.status = "";
+            self.dirty = true;
+        }
+
+        fn rec_step(&mut self) {
+            let Some(mut voice) = self.voice.take() else { return };
+            let (mut ns, mut wn, mut enc) = (self.ns, self.wn, self.enc);
+            let samples = st!(SAMPLES);
+            let wbuf = st!(WRITE);
+            let rc = voice.pump(self.api, |s| {
+                samples[ns] = s;
+                ns += 1;
+                if ns == samples.len() {
+                    ns = 0;
+                    if wn + 123 <= WBUF {
+                        wn += adpcm::encode_block(&mut enc, samples, &mut wbuf[wn..]);
+                    }
+                }
+            });
+            self.rec_level = self.rec_level.max(voice.take_level());
+            self.ns = ns;
+            self.enc = enc;
+            self.voice = Some(voice);
+            if wn > 0 {
+                self.rec_crc = crc32_update(self.rec_crc, &wbuf[..wn]);
+                let name = rec_name(self.rec_id);
+                if self.api.file_write(name.as_str(), &wbuf[..wn], true) < 0 {
+                    self.status = "Stockage plein";
+                    self.finish_recording();
+                    return;
+                }
+                self.rec_bytes += wn as u32;
+                self.wn = 0;
+            }
+            if rc < 0 || self.rec_bytes >= MAX_REC_BYTES {
+                self.finish_recording();
+            }
+        }
+
+        fn finish_recording(&mut self) {
+            if !self.recording {
+                return;
+            }
+            Voice::stop(self.api);
+            self.voice = None;
+            self.recording = false;
+            let secs = (self.api.now().wrapping_sub(self.rec_start) / 1000).min(65535) as u16;
+            if self.rec_bytes > 0 {
+                let m = Memo { id: self.rec_id, secs, bytes: self.rec_bytes, crc: self.rec_crc };
+                if self.index.add(m) {
+                    self.index.next_id = self.index.next_id.wrapping_add(1).max(1);
+                    self.save_index();
+                    self.start_tx();
+                } else {
+                    self.api.file_delete(rec_name(self.rec_id).as_str());
+                }
+            } else {
+                self.api.file_delete(rec_name(self.rec_id).as_str());
+            }
+            self.dirty = true;
+        }
+
+        fn save_index(&self) {
+            let b = st!(BLOB);
+            self.index.encode(b);
+            self.api.save(&b[..]);
+        }
+
+        // ---------- memo transfer ----------
+        fn start_tx(&mut self) {
+            if self.tx_id != 0 || self.index.n == 0 {
+                return;
+            }
+            let m = self.index.memos[0];
+            self.tx_id = m.id;
+            self.tx_off = 0;
+            self.tx_acked = 0;
+            self.tx_total = m.bytes;
+            self.tx_crc = m.crc;
+            self.tx_end_sent = false;
+            self.tx_retries = 0;
+            self.tx_last_ack = self.api.now();
+            self.send_meta();
+        }
+
+        fn send_meta(&self) -> bool {
+            let m = self.index.find(self.tx_id).unwrap_or_default();
+            let mut b = [0u8; 12];
+            b[..2].copy_from_slice(&m.id.to_le_bytes());
+            b[2..4].copy_from_slice(&m.secs.to_le_bytes());
+            b[4..8].copy_from_slice(&m.bytes.to_le_bytes());
+            b[8..].copy_from_slice(&m.crc.to_le_bytes());
+            self.send(REC_META, &b)
+        }
+
+        fn on_ack(&mut self, b: &[u8]) {
+            let (Some(id), Some(next), Some(&status)) = (u16le(b, 0), u32le(b, 2), b.get(6)) else { return };
+            if id != self.tx_id {
+                return;
+            }
+            self.tx_last_ack = self.api.now();
+            self.tx_retries = 0;
+            match status {
+                0 => self.tx_acked = self.tx_acked.max(next.min(self.tx_total)),
+                1 => {
+                    self.api.file_delete(rec_name(id).as_str());
+                    self.index.remove(id);
+                    self.save_index();
+                    self.tx_id = 0;
+                    self.start_tx();
+                }
+                2 => {
+                    self.tx_acked = next.min(self.tx_total);
+                    self.tx_off = self.tx_acked;
+                    self.tx_end_sent = false;
+                }
+                _ => self.tx_id = 0, // the phone refused it: the file stays, "Envoyer" tries again
+            }
+            self.dirty = true;
+        }
+
+        fn tx_step(&mut self) {
+            if self.tx_id == 0 {
+                return;
+            }
+            let now = self.api.now();
+            if now.wrapping_sub(self.tx_last_ack) > 6000 {
+                self.tx_retries += 1;
+                if self.tx_retries > 5 {
+                    self.tx_id = 0; // phone away: stays on the watch, retried at the next start or tap
+                    self.dirty = true;
+                    return;
+                }
+                self.tx_last_ack = now;
+                self.tx_off = self.tx_acked;
+                self.tx_end_sent = false;
+                self.send_meta();
+                return;
+            }
+            let name = rec_name(self.tx_id);
+            for _ in 0..4 {
+                if self.tx_off >= self.tx_total {
+                    if !self.tx_end_sent {
+                        let mut b = [0u8; 10];
+                        b[..2].copy_from_slice(&self.tx_id.to_le_bytes());
+                        b[2..6].copy_from_slice(&self.tx_total.to_le_bytes());
+                        b[6..].copy_from_slice(&self.tx_crc.to_le_bytes());
+                        self.tx_end_sent = self.send(REC_END, &b);
+                    }
+                    return;
+                }
+                if self.tx_off - self.tx_acked >= WINDOW {
+                    return;
+                }
+                let want = (self.tx_total - self.tx_off).min(CHUNK as u32) as usize;
+                let chunk = &mut st!(CHUNKBUF)[..want];
+                let n = self.api.file_read(name.as_str(), self.tx_off as usize, chunk);
+                if n <= 0 {
+                    self.tx_id = 0;
+                    self.status = "Fichier vocal illisible";
+                    self.dirty = true;
+                    return;
+                }
+                let mut b = [0u8; 6 + CHUNK];
+                b[..2].copy_from_slice(&self.tx_id.to_le_bytes());
+                b[2..6].copy_from_slice(&self.tx_off.to_le_bytes());
+                b[6..6 + n as usize].copy_from_slice(&chunk[..n as usize]);
+                if !self.send(REC_CHUNK, &b[..6 + n as usize]) {
+                    return;
+                }
+                self.tx_off += n as u32;
+            }
+        }
+
+        // ---------- input ----------
+        fn touch(&mut self, x: i16, y: i16) {
+            if y < 100 {
+                let t = if x < 190 { 0 } else if x < 276 { 1 } else { 2 };
+                if t != self.tab {
+                    self.tab = t;
+                    self.scroll = 0;
+                    if t == 0 && self.list_n == 0 {
+                        self.send(LIST_REQ, &self.list_off.to_le_bytes());
+                    }
+                    if t == 2 {
+                        self.send(HS_REQ, &[0]);
+                        self.hs_last_req = self.api.now();
+                    }
+                    self.dirty = true;
+                }
+                return;
+            }
+            match self.tab {
+                0 => self.touch_music(x, y),
+                1 => self.touch_rec(x, y),
+                _ => {
+                    if inside(x, y, 133, 140, 200, 60) {
+                        self.send(HS_TOGGLE, &[2]);
+                    }
+                }
+            }
+        }
+
+        fn touch_music(&mut self, x: i16, y: i16) {
+            if self.state == 0 {
+                for i in 0..self.list_n as usize {
+                    if inside(x, y, 70, 134 + 46 * i as i16, 326, 40) {
+                        let idx = self.list_off + i as u16;
+                        self.send(PLAY, &idx.to_le_bytes());
+                        return;
+                    }
+                }
+                if y >= 330 && y < 372 {
+                    if x < 166 && self.list_off >= 4 {
+                        self.page(self.list_off - 4);
+                    } else if x > 300 && self.list_off + 4 < self.list_total {
+                        self.page(self.list_off + 4);
+                    } else if (173..293).contains(&x) {
+                        self.send(CTRL, &[CTRL_CAPTURE]);
+                    }
+                }
+            } else {
+                if inside(x, y, 90, 210, 80, 70) {
+                    self.send(CTRL, &[CTRL_PREV]);
+                } else if inside(x, y, 193, 210, 80, 70) {
+                    self.send(CTRL, &[CTRL_PAUSE]);
+                } else if inside(x, y, 296, 210, 80, 70) {
+                    self.send(CTRL, &[CTRL_NEXT]);
+                } else if inside(x, y, 173, 360, 120, 36) {
+                    self.send(CTRL, &[CTRL_STOP]);
+                    self.stop_music();
+                }
+            }
+        }
+
+        fn page(&mut self, off: u16) {
+            self.list_off = off;
+            self.list_n = 0;
+            self.send(LIST_REQ, &off.to_le_bytes());
+            self.dirty = true;
+        }
+
+        fn touch_rec(&mut self, x: i16, y: i16) {
+            if inside(x, y, 183, 150, 100, 100) {
+                if self.recording {
+                    self.finish_recording();
+                } else {
+                    self.start_recording();
+                }
+            } else if !self.recording && self.index.n > 0 && inside(x, y, 153, 330, 160, 40) {
+                self.tx_id = 0;
+                self.start_tx();
+                self.dirty = true;
+            }
+        }
+
+        fn crown(&mut self, d: i16) {
+            match self.tab {
+                0 if self.state != 0 => {
+                    self.volume = (i16::from(self.volume) + d * 4).clamp(0, 100) as u8;
+                    self.dirty = true;
+                }
+                2 => {
+                    let max = self.client_n.saturating_sub(3);
+                    self.scroll = (self.scroll as i32 + i32::from(d)).clamp(0, max as i32) as usize;
+                    self.dirty = true;
+                }
+                _ => {}
+            }
+        }
+
+        // ---------- drawing ----------
+        fn draw(&mut self) {
+            let api = self.api;
+            api.rect(0, 0, 466, 466, BG);
+            let tabs = [("Music", 150), ("Micro", 233), ("Spot", 316)];
+            for (i, (name, cx)) in tabs.iter().enumerate() {
+                let on = i as u8 == self.tab;
+                api.text(*cx - 8 * name.len() as i16, 58, name, if on { FG } else { DIM });
+                if on {
+                    api.rect(*cx - 36, 84, 72, 3, RED);
+                }
+            }
+            match self.tab {
+                0 => self.draw_music(),
+                1 => self.draw_rec(),
+                _ => self.draw_hotspot(),
+            }
+            if !self.status.is_empty() {
+                center(api, 410, self.status, RED);
+            }
+            api.show();
+            self.dirty = false;
+            self.last_draw = api.now();
+        }
+
+        fn draw_music(&self) {
+            let api = self.api;
+            center(api, 104, "Musique", DIM);
+            if self.state == 0 {
+                if self.list_n == 0 {
+                    center(api, 190, "Aucune liste", FG);
+                    center(api, 220, "Ouvre CMF Hub sur", DIM);
+                    center(api, 244, "le telephone", DIM);
+                }
+                for i in 0..self.list_n as usize {
+                    let y = 134 + 46 * i as i16;
+                    api.rect(70, y, 326, 40, PANEL);
+                    api.text(84, y + 12, txt(&self.titles[i][..self.title_len[i] as usize]), FG);
+                }
+                button(api, 100, 330, 60, 40, PANEL, "<", FG);
+                button(api, 173, 330, 120, 40, RED, "Son tel", FG);
+                button(api, 306, 330, 60, 40, PANEL, ">", FG);
+                let mut t = Text::<24>::new();
+                t.num(u32::from(self.list_off) + 1).str("-").num((u32::from(self.list_off) + 4).min(u32::from(self.list_total)))
+                    .str("/").num(u32::from(self.list_total));
+                center(api, 382, t.as_str(), DIM);
+            } else {
+                center(api, 140, txt(&self.playing_title[..(self.playing_len as usize).min(22)]), FG);
+                center(api, 170, if self.state == 2 { "Pause" } else { "Lecture" }, DIM);
+                button(api, 90, 210, 80, 70, PANEL, "<<", FG);
+                button(api, 193, 210, 80, 70, RED, if self.state == 2 { "PLAY" } else { "||" }, FG);
+                button(api, 296, 210, 80, 70, PANEL, ">>", FG);
+                let mut t = Text::<16>::new();
+                t.str("Vol ").num(u32::from(self.volume)).str("%");
+                center(api, 296, t.as_str(), FG);
+                api.rect(113, 326, 240, 10, PANEL);
+                api.rect(113, 326, 240 * u16::from(self.volume) / 100, 10, RED);
+                button(api, 173, 360, 120, 36, PANEL, "Stop", FG);
+            }
+        }
+
+        fn draw_rec(&self) {
+            let api = self.api;
+            center(api, 104, "Dictaphone", DIM);
+            if self.recording {
+                api.rect(183, 150, 100, 100, RED);
+                center(api, 192, "STOP", FG);
+                let mut t = Text::<16>::new();
+                clock(&mut t, self.api.now().wrapping_sub(self.rec_start) / 1000);
+                center(api, 270, t.as_str(), FG);
+                let lvl = (self.rec_level.min(32767) * 200 / 32767) as u16;
+                api.rect(133, 304, 200, 8, PANEL);
+                api.rect(133, 304, lvl, 8, GREEN);
+                center(api, 330, "max 5:00", DIM);
+            } else {
+                api.rect(183, 150, 100, 100, RED);
+                center(api, 192, "REC", FG);
+                if self.index.n > 0 {
+                    let mut t = Text::<24>::new();
+                    t.str("En attente: ").num(u32::from(self.index.n));
+                    center(api, 270, t.as_str(), FG);
+                    if self.tx_id != 0 && self.tx_total > 0 {
+                        let mut p = Text::<24>::new();
+                        p.str("Envoi ").num(self.tx_acked * 100 / self.tx_total).str("%");
+                        center(api, 300, p.as_str(), GREEN);
+                    } else {
+                        button(api, 153, 330, 160, 40, PANEL, "Envoyer", FG);
+                    }
+                } else {
+                    center(api, 280, "Envoye au telephone", DIM);
+                    center(api, 304, "a l'arret", DIM);
+                }
+            }
+        }
+
+        fn draw_hotspot(&self) {
+            let api = self.api;
+            center(api, 104, "Point d'acces", DIM);
+            if !self.hs_known {
+                center(api, 210, "En attente du", DIM);
+                center(api, 234, "telephone...", DIM);
+                button(api, 133, 140, 200, 60, PANEL, "Demander", FG);
+                return;
+            }
+            if self.hs_on {
+                button(api, 133, 140, 200, 60, RED, "ARRETER", FG);
+            } else {
+                button(api, 133, 140, 200, 60, PANEL, "DEMARRER", FG);
+            }
+            if self.hs_on {
+                let mut t = Text::<24>::new();
+                t.num(u32::from(self.hs_n)).str(if self.hs_n == 1 { " appareil" } else { " appareils" });
+                center(api, 214, t.as_str(), FG);
+                let mut d = Text::<16>::new();
+                duration(&mut d, self.hs_dur);
+                let mut t = Text::<32>::new();
+                t.str("Duree ").str(d.as_str());
+                center(api, 238, t.as_str(), FG);
+                let mut s = Text::<16>::new();
+                size(&mut s, self.hs_kb);
+                let mut t = Text::<32>::new();
+                t.str(s.as_str());
+                if self.hs_limit_kb > 0 {
+                    let mut l = Text::<16>::new();
+                    size(&mut l, self.hs_limit_kb);
+                    t.str(" / ").str(l.as_str());
+                }
+                center(api, 262, t.as_str(), if self.hs_alert != 0 { RED } else { FG });
+                for i in 0..3 {
+                    let k = self.scroll + i;
+                    if k >= self.client_n {
+                        break;
+                    }
+                    let c = &self.clients[k];
+                    let mut d = Text::<16>::new();
+                    duration(&mut d, c.secs);
+                    let mut t = Text::<32>::new();
+                    t.str(txt(&c.name[..(c.len as usize).min(14)])).str(" ").str(d.as_str());
+                    center(api, 296 + 26 * i as i16, t.as_str(), DIM);
+                }
+            } else {
+                center(api, 226, "Point d'acces coupe", DIM);
+                let mut s = Text::<16>::new();
+                size(&mut s, self.hs_kb);
+                let mut t = Text::<32>::new();
+                t.str("Derniere: ").str(s.as_str());
+                if self.hs_kb > 0 {
+                    center(api, 252, t.as_str(), DIM);
+                }
+            }
+            let backend = match self.hs_backend {
+                1 => "via Shizuku",
+                2 => "via accessibilite",
+                3 => "via root",
+                _ => "aucun acces: voir app",
+            };
+            center(api, 384, backend, DIM);
+        }
+    }
+
+    fn inside(x: i16, y: i16, rx: i16, ry: i16, w: i16, h: i16) -> bool {
+        x >= rx && x < rx + w && y >= ry && y < ry + h
+    }
+
+    fn center(api: &Api, y: i16, s: &str, color: u16) {
+        let n = s.len().min(28) as i16;
+        api.text(233 - 8 * n, y, s, color);
+    }
+
+    fn button(api: &Api, x: i16, y: i16, w: u16, h: u16, fill: u16, label: &str, color: u16) {
+        api.rect(x, y, w, h, fill);
+        api.text(x + w as i16 / 2 - 8 * label.len() as i16, y + h as i16 / 2 - 8, label, color);
+    }
+
+    fn main(api: &'static Api) -> i32 {
+        let app = unsafe { &mut *core::ptr::addr_of_mut!(APP) }.insert(new_app(api));
+        let blob = st!(BLOB);
+        let n = api.load(blob);
+        if n > 0 {
+            app.index = Index::decode(&blob[..n as usize]);
+        }
+        app.send(HELLO, &[1]);
+        app.send(LIST_REQ, &[0, 0]);
+        app.start_tx();
+        let mut was_hs_alert = false;
+        loop {
+            let busy = app.audio_open || app.recording || app.tx_id != 0;
+            let mut wait: i32 = if busy { 30 } else { 400 };
+            if let Some(t) = app.vib_off {
+                wait = wait.min(t.wrapping_sub(api.now()) as i32).max(0);
+            }
+            if let Some(e) = api.event(wait as u32) {
+                match e.kind {
+                    BUTTON => break,
+                    PAUSE => {
+                        app.finish_recording();
+                        if app.state != 0 {
+                            app.send(CTRL, &[CTRL_STOP]);
+                        }
+                        app.stop_music();
+                        loop {
+                            match api.event(u32::MAX).map(|e| e.kind) {
+                                Some(RESUME) => break,
+                                Some(BUTTON) => return 0,
+                                _ => {}
+                            }
+                        }
+                        app.dirty = true;
+                    }
+                    CROWN => app.crown(e.delta),
+                    TOUCH_DOWN => app.touch(e.x, e.y),
+                    _ => {}
+                }
+            }
+            while let Some(m) = api.recv(st!(MSG)) {
+                let m: &[u8] = m;
+                let mut copy = [0u8; 128];
+                copy[..m.len()].copy_from_slice(m);
+                app.on_msg(&copy[..m.len()]);
+            }
+            if let Some(t) = app.vib_off {
+                if (api.now().wrapping_sub(t) as i32) >= 0 {
+                    api.vibrate(0, HZ);
+                    app.vib_off = None;
+                }
+            }
+            app.audio_step();
+            app.rec_step();
+            app.tx_step();
+            let now = api.now();
+            if app.tab == 2 && now.wrapping_sub(app.hs_last_req) > 3000 {
+                app.send(HS_REQ, &[0]);
+                app.hs_last_req = now;
+            }
+            let tick = (app.recording || app.tab == 2 || app.tx_id != 0) && now.wrapping_sub(app.last_draw) > 1000;
+            if app.dirty || tick {
+                app.draw();
+            }
+            was_hs_alert = app.hs_alert != 0 || was_hs_alert;
+        }
+        let _ = was_hs_alert;
+        app_cleanup(api);
+        0
+    }
+
+    fn app_cleanup(api: &Api) {
+        if let Some(app) = unsafe { &mut *core::ptr::addr_of_mut!(APP) }.as_mut() {
+            app.finish_recording();
+            if app.state != 0 {
+                app.send(CTRL, &[CTRL_STOP]);
+            }
+            app.reset_audio();
+        }
+        api.vibrate(0, HZ);
+    }
+}
