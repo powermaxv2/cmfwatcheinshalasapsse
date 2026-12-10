@@ -61,19 +61,20 @@ object HubLink {
 }
 
 /**
- * Phone hotspot control & statistics.
- * - State detection: sticky/live WIFI_AP_STATE_CHANGED broadcast + NetworkInterface scan (incl. wlan0 AP gateway)
- *   + WifiManager reflection + Shizuku dumpsys. Works WITHOUT root or Shizuku.
+ * Silent, screen-off phone hotspot control & statistics (NO Accessibility, NO screen wake).
+ * - ON/OFF control:
+ *   1. Shizuku Binder (ITetheringConnector via ShizukuBinderWrapper): works silently with screen locked/off on Android 12-16.
+ *   2. WRITE_SETTINGS ("Modifier les paramètres système"): direct ITetheringConnector call without Shizuku where allowed.
+ * - State detection: sticky/live WIFI_AP_STATE_CHANGED broadcast + NetworkInterface scan + Shizuku dumpsys.
  * - Shared data: /proc/net/dev (Shizuku) -> TrafficStats per-iface -> TrafficStats mobile data delta fallback.
- * - ON/OFF toggle: Accessibility Service (rootless, works even when Wi-Fi disconnects!) -> Shizuku -> notification fallback.
  */
 object Hotspot {
     data class Snapshot(
         val on: Boolean = false,
         val iface: String? = null,
-        val backend: Int = 0, // 0 = none, 1 = Shizuku, 2 = Accessibility
+        val backend: Int = 0, // 0 = none, 1 = Shizuku Binder, 2 = WRITE_SETTINGS
         val shizuku: Boolean = false,
-        val a11y: Boolean = false,
+        val writeSettings: Boolean = false,
         val durSec: Long = 0,
         val sharedKb: Long = 0,
         val counterSrc: String = "",
@@ -94,14 +95,12 @@ object Hotspot {
     private val seen = mutableMapOf<String, Long>()
     private fun prefs(c: Context) = c.getSharedPreferences("hub", 0)
 
-    /** Keeps hotspot start timestamp accurate even if toggled manually before opening the watch app. */
     fun registerReceiver(ctx: Context) {
         if (receiverRegistered) return
         val appCtx = ctx.applicationContext
         val rx = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 val st = intent.getIntExtra("wifi_state", -1)
-                // 13 = WIFI_AP_STATE_ENABLED, 11 = WIFI_AP_STATE_DISABLED
                 if (st == 13) {
                     apBroadcastOn = true
                     if (startedAt == 0L) {
@@ -158,10 +157,10 @@ object Hotspot {
         }.onFailure { Log.w(TAG, "sh($cmd): $it") }.getOrNull()
     }
 
-    /** 2 = Accessibility (preferred rootless ON/OFF), 1 = Shizuku, 0 = none. */
-    fun backend(): Int = when {
-        HubA11yService.isReady() -> 2
+    /** 1 = Shizuku Binder (best, Android 12-16 screen-off), 2 = WRITE_SETTINGS only, 0 = none. */
+    fun backend(ctx: Context): Int = when {
         shizukuReady() -> 1
+        SilentTether.canWriteSettings(ctx) -> 2
         else -> 0
     }
 
@@ -180,7 +179,6 @@ object Hotspot {
     }
 
     private fun activeIface(allowWlan0Gateway: Boolean): String? {
-        // 1. Standard Java NetworkInterface (works WITHOUT Shizuku or special permissions)
         runCatching {
             val en = NetworkInterface.getNetworkInterfaces() ?: return@runCatching null
             var wlan0Fallback: String? = null
@@ -191,7 +189,6 @@ object Hotspot {
                 val addrs = ni.inetAddresses.toList().filterIsInstance<Inet4Address>().filter { !it.isLoopbackAddress }
                 if (addrs.isEmpty()) continue
                 if (IFACE_RE.matches(name)) return name
-                // Many Qualcomm/Nothing/Xiaomi phones run SoftAP on wlan0 with gateway IP 192.168.*.1
                 if (name == "wlan0" && addrs.any { ip ->
                         val h = ip.hostAddress.orEmpty()
                         h.startsWith("192.168.43.") || h.startsWith("192.168.137.") || (allowWlan0Gateway && h.endsWith(".1"))
@@ -202,7 +199,6 @@ object Hotspot {
             }
             if (wlan0Fallback != null) return wlan0Fallback
         }
-        // 2. Shizuku ip link
         sh("ip -o link show")?.lineSequence()?.forEach { l ->
             val parts = l.split(':')
             if (parts.size >= 3) {
@@ -213,20 +209,17 @@ object Hotspot {
         return null
     }
 
-    /** Reliably detects whether the Wi-Fi hotspot is ON (works without Shizuku or root). */
     private fun isOn(ctx: Context): Pair<Boolean, String?> {
         val sticky = stickyApState(ctx)
         val iface = activeIface(sticky == true)
         if (iface != null) return true to iface
         if (sticky == true) return true to null
-        // WifiManager reflection (works on older/unrestricted OEMs)
         val wmOn = runCatching {
             val wm = ctx.applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             val m = wm.javaClass.getDeclaredMethod("isWifiApEnabled").apply { isAccessible = true }
             m.invoke(wm) as Boolean
         }.getOrDefault(false)
         if (wmOn) return true to null
-        // Shizuku dumpsys tethering / wifi
         val dump = sh("dumpsys wifi | grep -i -m5 'SoftAp\\|mWifiApState'")
         if (dump != null && ("WIFI_AP_STATE_ENABLED" in dump || "Started" in dump)) return true to null
         return false to null
@@ -258,24 +251,20 @@ object Hotspot {
         return maxOf(0L, rx) + maxOf(0L, tx)
     }
 
-    private fun openSettingsFallback(ctx: Context) {
-        val tetherIntent = Intent("android.settings.TETHER_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val launched = runCatching { ctx.startActivity(tetherIntent); true }.getOrDefault(false)
-        if (!launched) {
-            runCatching { ctx.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-        }
+    private fun notifyNeedPermission(ctx: Context, detail: String) {
         runCatching {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             val chId = "cmf_hub_hotspot"
             nm.createNotificationChannel(NotificationChannel(chId, "CMF Hub Hotspot", NotificationManager.IMPORTANCE_HIGH))
+            val tetherIntent = Intent("android.settings.TETHER_SETTINGS").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             val pi = PendingIntent.getActivity(
                 ctx, 42, tetherIntent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
             )
             val n = NotificationCompat.Builder(ctx, chId)
                 .setSmallIcon(R.drawable.ic_launcher_foreground)
-                .setContentTitle("Point d'accès demandé depuis la montre")
-                .setContentText("Activez l'Accessibilité dans CMF Hub ou touchez ici pour les réglages.")
+                .setContentTitle("Point d'accès (CMF Hub)")
+                .setContentText(detail)
                 .setContentIntent(pi)
                 .setAutoCancel(true)
                 .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -284,6 +273,7 @@ object Hotspot {
         }
     }
 
+    /** Silent, screen-off toggle using Shizuku Binder first, then WRITE_SETTINGS direct Binder. */
     suspend fun toggle(ctx: Context, mode: Int) = withContext(Dispatchers.IO) {
         val (on, _) = isOn(ctx)
         val want = when (mode) {
@@ -296,47 +286,46 @@ object Hotspot {
             return@withContext
         }
 
-        // 1. Accessibility Service (works rootless, survives Wi-Fi disconnect!)
-        if (HubA11yService.isReady()) {
-            DevLog.log(ctx, "hotspot toggle($want) via Accessibilité")
-            val clicked = HubA11yService.toggleHotspot(want)
-            delay(1200)
-            if (isOn(ctx).first == want) {
+        val errors = mutableListOf<String>()
+
+        // 1. Shizuku Binder (ITetheringConnector via ShizukuBinderWrapper) — silent, works screen-off on Android 12-16!
+        if (shizukuReady()) {
+            val res = SilentTether.setHotspot(ctx, want, useShizuku = true)
+            DevLog.log(ctx, "SilentTether(shizuku, want=$want) -> ok=${res.ok} code=${res.code} ${res.detail}")
+            if (res.ok) {
+                delay(900)
                 startedAt = if (want) System.currentTimeMillis() else 0L
                 baseIfaceBytes = if (want) ifaceBytes(activeIface(true)) else 0L
                 baseMobileBytes = if (want) mobileBytes() else 0L
-                snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé (Accessibilité)" else "Coupé (Accessibilité)")
+                snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé en veille (Shizuku Binder)" else "Coupé en veille (Shizuku Binder)")
                 return@withContext
             }
-            if (clicked) {
-                snapshot.value = snapshot.value.copy(lastInfo = "Clic envoyé, en attente du système…")
+            errors += "Shizuku: ${res.detail}"
+        }
+
+        // 2. Direct WRITE_SETTINGS Binder (no Shizuku needed on devices that accept WRITE_SETTINGS)
+        if (SilentTether.canWriteSettings(ctx)) {
+            val res = SilentTether.setHotspot(ctx, want, useShizuku = false)
+            DevLog.log(ctx, "SilentTether(writeSettings, want=$want) -> ok=${res.ok} code=${res.code} ${res.detail}")
+            if (res.ok) {
+                delay(900)
+                startedAt = if (want) System.currentTimeMillis() else 0L
+                baseIfaceBytes = if (want) ifaceBytes(activeIface(true)) else 0L
+                baseMobileBytes = if (want) mobileBytes() else 0L
+                snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé en veille (Paramètres système)" else "Coupé en veille (Paramètres système)")
                 return@withContext
             }
+            errors += "Paramètres système: ${res.detail}"
         }
 
-        // 2. Shizuku shell commands (fallback)
-        if (shizukuReady()) {
-            val cmds = if (want) {
-                listOf("cmd wifi start-softap CMFHub open", "cmd tethering start-tethering wifi", "cmd connectivity start-tethering wifi")
-            } else {
-                listOf("cmd wifi stop-softap", "cmd tethering stop-tethering wifi", "cmd connectivity stop-tethering wifi")
-            }
-            for (c in cmds) {
-                val out = sh(c)?.trim().orEmpty()
-                DevLog.log(ctx, "hs shizuku '$c' -> $out")
-                delay(1000)
-                if (isOn(ctx).first == want) {
-                    startedAt = if (want) System.currentTimeMillis() else 0L
-                    snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé (Shizuku)" else "Coupé (Shizuku)")
-                    return@withContext
-                }
-            }
+        val msg = if (errors.isEmpty()) {
+            "Autorisez 'Modifier paramètres système' et Shizuku dans CMF Hub"
+        } else {
+            errors.joinToString(" | ")
         }
-
-        // 3. Fallback: open settings + notification
-        DevLog.log(ctx, "hotspot toggle($want): ni Accessibilité ni Shizuku disponible")
-        openSettingsFallback(ctx)
-        snapshot.value = snapshot.value.copy(lastInfo = "Activez l'Accessibilité CMF Hub pour ON/OFF auto")
+        DevLog.log(ctx, "hotspot toggle failed: $msg")
+        snapshot.value = snapshot.value.copy(lastInfo = msg)
+        notifyNeedPermission(ctx, msg)
     }
 
     fun clients(iface: String?): List<Client> {
@@ -407,9 +396,9 @@ object Hotspot {
         val snap = Snapshot(
             on = on,
             iface = iface,
-            backend = backend(),
+            backend = backend(ctx),
             shizuku = shizukuReady(),
-            a11y = HubA11yService.isReady(),
+            writeSettings = SilentTether.canWriteSettings(ctx),
             durSec = dur,
             sharedKb = kb,
             counterSrc = src,

@@ -780,9 +780,9 @@ impl Ui {
         }
 
         let hint = match v.hs_backend {
-            2 => "Accessibilite active",
-            1 => "Shizuku actif",
-            _ => "Activez Accessibilite\ndans CMF Hub (tel)",
+            1 => "Shizuku (veille OK)",
+            2 => "Param. systeme (veille OK)",
+            _ => "Autorisez Param. + Shizuku\ndans CMF Hub (tel)",
         };
         let _ = self.b.text(self.h_hint, hint);
 

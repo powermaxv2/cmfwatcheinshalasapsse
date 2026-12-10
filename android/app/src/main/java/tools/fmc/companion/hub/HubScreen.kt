@@ -2,6 +2,7 @@ package tools.fmc.companion.hub
 
 import android.Manifest
 import android.content.Intent
+import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -25,7 +26,7 @@ import tools.fmc.companion.RpcService
 import tools.fmc.companion.kInstall
 import tools.fmc.companion.wire.InstallError
 
-/** CMF Hub's page: live BLE link status, watch installer, and phone-side settings for all 3 tabs. */
+/** CMF Hub's page: live BLE link status, watch installer, and silent screen-off hotspot controls. */
 @Composable
 fun HubScreen(model: AppModel, back: () -> Unit) {
     val ctx = LocalContext.current
@@ -45,7 +46,6 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
     val link by HubLink.state
     val snap by Hotspot.snapshot
 
-    // Auto-start RpcService when entering HubScreen if Bluetooth is already granted, and poll local hotspot state every 2s.
     LaunchedEffect(Unit) {
         if (!model.services) model.switchServices(true) else RpcService.start(ctx)
         while (true) {
@@ -61,7 +61,7 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
         TextButton(back) { Text("← Retour") }
         Text("CMF Hub", fontSize = 28.sp, fontWeight = FontWeight.Bold)
 
-        // ---- Live BLE Watch Link Status Card (crucial!) ----
+        // ---- Live BLE Watch Link Status Card ----
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Text(
@@ -91,7 +91,7 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
                 try {
                     val pkg = ctx.assets.open("cmf-hub.wp2app").readBytes()
                     kInstall(ctx, model, pkg) { progress = it }
-                    msg = "CMF Hub v4 installé sur la montre ! Liaison réactivée."
+                    msg = "CMF Hub v5 installé sur la montre ! Liaison réactivée."
                     model.switchServices(true)
                     model.check()
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -107,7 +107,7 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
                 }
             }
         }, Modifier.fillMaxWidth().height(60.dp), enabled = progress == null && model.loader != null) {
-            Text("Envoyer à la montre (v4)", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            Text("Envoyer à la montre (v5)", fontSize = 19.sp, fontWeight = FontWeight.Bold)
         }
         progress?.let { LinearProgressIndicator({ it.toFloat() }, Modifier.fillMaxWidth()) }
         if (model.loader == null) Text("Connectez d'abord la montre dans l'onglet Montre (loader FMC requis).")
@@ -115,8 +115,8 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
 
         HorizontalDivider()
 
-        // ---- Hotspot Section ----
-        Text("Point d'accès", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        // ---- Hotspot Section (Silent, screen-off!) ----
+        Text("Point d'accès (fonctionne écran éteint)", fontWeight = FontWeight.Bold, fontSize = 18.sp)
         Text(
             "État actuel : " + if (snap.on) {
                 "ACTIF (${snap.iface ?: "wifi"}) · ${snap.durSec}s · ${snap.sharedKb / 1024} Mo (${snap.counterSrc}) · ${snap.clients.size} appareil(s)"
@@ -127,26 +127,34 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
         )
         Text(
             when {
-                snap.a11y -> "✓ Accessibilité active : ON/OFF depuis la montre prêt (sans root, sans PC)."
-                snap.shizuku -> "✓ Shizuku actif (recommandé : activez aussi l'Accessibilité car Shizuku Wi-Fi coupe parfois avec le hotspot)."
-                else -> "Pour que le bouton 'Lancer' de la montre active/coupe le partage, activez le service d'Accessibilité CMF Hub ci-dessous :"
+                snap.shizuku -> "✓ Shizuku Binder actif : ON/OFF silencieux même téléphone en veille (utilise votre SSID/mot de passe système)."
+                snap.writeSettings -> "✓ Paramètres système autorisés (ajoutez Shizuku si Android 13+ refuse le code 14)."
+                else -> "Aucune Accessibilité requise ! Autorisez « Modifier les paramètres système » + Shizuku pour lancer/couper même écran éteint :"
             },
         )
-        if (snap.lastInfo.isNotEmpty()) Text("Dernière action : ${snap.lastInfo}", fontSize = 13.sp)
+        if (snap.lastInfo.isNotEmpty()) Text("Résultat : ${snap.lastInfo}", fontSize = 13.sp)
+
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button({
-                runCatching { ctx.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
-            }) { Text(if (snap.a11y) "Accessibilité ✓" else "Activer Accessibilité") }
-            OutlinedButton({
-                scope.launch {
-                    Hotspot.toggle(ctx, 2)
-                    withContext(Dispatchers.IO) { Hotspot.refreshLocal(ctx) }
+                runCatching {
+                    ctx.startActivity(
+                        Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:${ctx.packageName}"))
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    )
                 }
-            }) { Text("Tester ON/OFF") }
+            }) { Text(if (snap.writeSettings) "Param. système ✓" else "Param. système") }
+            Button({
+                Hotspot.requestShizuku()
+                scope.launch(Dispatchers.IO) { Hotspot.refreshLocal(ctx) }
+            }) { Text(if (snap.shizuku) "Shizuku ✓" else "Autoriser Shizuku") }
         }
-        OutlinedButton({ Hotspot.requestShizuku() }) {
-            Text(if (snap.shizuku) "Shizuku autorisé ✓" else "Autoriser Shizuku (optionnel)")
-        }
+        OutlinedButton({
+            scope.launch {
+                Hotspot.toggle(ctx, 2)
+                withContext(Dispatchers.IO) { Hotspot.refreshLocal(ctx) }
+            }
+        }) { Text("Tester ON/OFF (silencieux)") }
+
         OutlinedTextField(
             limMb,
             { limMb = it.filter(Char::isDigit); prefs.edit().putLong("limit_mb", limMb.toLongOrNull() ?: 0).apply() },
