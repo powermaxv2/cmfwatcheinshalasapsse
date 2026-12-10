@@ -16,7 +16,7 @@ Une app montre (`cmf-hub.wp2app`) à 3 onglets + une app Android qui l'installe 
 
 ## Limites honnêtes
 - **Non testé sur une vraie montre/téléphone** (aucun matériel dans l'environnement de build).
-- UI montre en canvas simple (pas LVGL) ; texte sans accents (police 8×8 ASCII).
+- UI montre en LVGL natif (polices système Nothing/CMF, cartes arrondies, arcs circulaires ; fallback canvas si loader ancien).
 - Hotspot : les commandes Shizuku varient selon le constructeur ; sinon la page réglages s'ouvre.
 - « Streamer le son du téléphone » (MediaProjection) **non implémenté** ; la musique vient des fichiers locaux. Le débit BLE peut limiter la fluidité audio.
 - Code vendoré sous MIT : cmf-wp2-app (SDK) et FMC Companion (`LICENSE.companion`).

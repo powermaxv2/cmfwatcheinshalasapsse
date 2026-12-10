@@ -4,6 +4,8 @@
 
 #[cfg_attr(not(target_os = "none"), allow(dead_code))]
 mod logic;
+#[cfg(any(target_os = "none", wp2_sim))]
+mod ui;
 
 #[cfg(not(any(target_os = "none", wp2_sim)))]
 fn main() {}
@@ -13,7 +15,8 @@ mod device {
     use crate::logic::*;
     use cmf_wp2_app::adpcm;
     use cmf_wp2_app::mic::Voice;
-    use cmf_wp2_app::{Api, BUTTON, CROWN, PAUSE, RESUME, TOUCH_DOWN};
+    use crate::ui::{Action, Ui, View};
+    use cmf_wp2_app::{Api, BUTTON, CROWN, LV, PAUSE, RESUME, TOUCH_DOWN};
 
     cmf_wp2_app::entry!(main);
     cmf_wp2_app::app_icon!();
@@ -125,6 +128,7 @@ mod device {
     }
 
     static mut APP: Option<App> = None;
+    static mut UI: Option<Ui> = None;
 
     fn new_app(api: &'static Api) -> App {
         App {
@@ -670,8 +674,107 @@ mod device {
             }
         }
 
+        fn on_action(&mut self, a: Action) {
+            match a {
+                Action::Tab(t) if t != self.tab => {
+                    self.tab = t;
+                    self.scroll = 0;
+                    if t == 0 && self.list_n == 0 {
+                        self.send(LIST_REQ, &self.list_off.to_le_bytes());
+                    }
+                    if t == 2 {
+                        self.send(HS_REQ, &[0]);
+                        self.hs_last_req = self.api.now();
+                    }
+                    self.dirty = true;
+                }
+                Action::PlayRow(i) if i < self.list_n as usize => {
+                    let idx = self.list_off + i as u16;
+                    self.send(PLAY, &idx.to_le_bytes());
+                }
+                Action::PrevPage if self.list_off >= 4 => self.page(self.list_off - 4),
+                Action::NextPage if self.list_off + 4 < self.list_total => self.page(self.list_off + 4),
+                Action::PrevTrack => { self.send(CTRL, &[CTRL_PREV]); }
+                Action::PlayPause => { self.send(CTRL, &[CTRL_PAUSE]); }
+                Action::NextTrack => { self.send(CTRL, &[CTRL_NEXT]); }
+                Action::StopMusic => {
+                    self.send(CTRL, &[CTRL_STOP]);
+                    self.stop_music();
+                }
+                Action::RecToggle => {
+                    if self.recording { self.finish_recording(); } else { self.start_recording(); }
+                }
+                Action::RecSync if !self.recording && self.index.n > 0 => {
+                    self.tx_id = 0;
+                    self.start_tx();
+                    self.dirty = true;
+                }
+                Action::HsToggle => { self.send(HS_TOGGLE, &[2]); }
+                _ => {}
+            }
+        }
+
         // ---------- drawing ----------
         fn draw(&mut self) {
+            if let Some(ui) = st!(UI).as_mut() {
+                let titles = [
+                    str_of(&self.titles[0], self.title_len[0]),
+                    str_of(&self.titles[1], self.title_len[1]),
+                    str_of(&self.titles[2], self.title_len[2]),
+                    str_of(&self.titles[3], self.title_len[3]),
+                ];
+                let playing = str_of(&self.playing_title, self.playing_len);
+                let mut cli_pairs = [("", 0u32); 2];
+                let mut cli_shown = 0usize;
+                for j in 0..2 {
+                    let idx = self.scroll + j;
+                    if idx < self.client_n {
+                        let c = &self.clients[idx];
+                        cli_pairs[cli_shown] = (str_of(&c.name, c.len), c.secs);
+                        cli_shown += 1;
+                    }
+                }
+                let rec_secs = if self.recording {
+                    self.api.now().wrapping_sub(self.rec_start) / 1000
+                } else {
+                    0
+                };
+                let tx_pct = if self.tx_id != 0 && self.tx_total > 0 {
+                    ((self.tx_acked * 100) / self.tx_total).min(100) as u8
+                } else {
+                    0
+                };
+                let view = View {
+                    tab: self.tab,
+                    status: self.status,
+                    titles: &titles,
+                    list_n: self.list_n,
+                    list_off: self.list_off,
+                    list_total: self.list_total,
+                    state: self.state,
+                    playing,
+                    volume: self.volume,
+                    recording: self.recording,
+                    rec_secs,
+                    rec_level: self.rec_level,
+                    memos_n: self.index.n,
+                    tx_active: self.tx_id != 0,
+                    tx_pct,
+                    hs_known: self.hs_known,
+                    hs_on: self.hs_on,
+                    hs_n: self.hs_n,
+                    hs_dur: self.hs_dur,
+                    hs_kb: self.hs_kb,
+                    hs_limit_kb: self.hs_limit_kb,
+                    hs_alert: self.hs_alert,
+                    clients: &cli_pairs,
+                    clients_shown: cli_shown,
+                };
+                ui.sync(&view);
+                self.dirty = false;
+                self.last_draw = self.api.now();
+                return;
+            }
             let api = self.api;
             api.rect(0, 0, 466, 466, BG);
             let tabs = [("Music", 150), ("Micro", 233), ("Spot", 316)];
@@ -834,6 +937,8 @@ mod device {
         x >= rx && x < rx + w && y >= ry && y < ry + h
     }
 
+    fn str_of(b: &[u8], n: u8) -> &str { core::str::from_utf8(&b[..(n as usize).min(b.len())]).unwrap_or("") }
+
     fn center(api: &Api, y: i16, s: &str, color: u16) {
         let n = s.len().min(28) as i16;
         api.text(233 - 8 * n, y, s, color);
@@ -846,6 +951,7 @@ mod device {
 
     fn main(api: &'static Api) -> i32 {
         let app = unsafe { &mut *core::ptr::addr_of_mut!(APP) }.insert(new_app(api));
+        *st!(UI) = api.lv().and_then(Ui::new);
         let blob = st!(BLOB);
         let n = api.load(blob);
         if n > 0 {
@@ -880,7 +986,12 @@ mod device {
                         app.dirty = true;
                     }
                     CROWN => app.crown(e.delta),
-                    TOUCH_DOWN => app.touch(e.x, e.y),
+                    LV => {
+                        if let Some(act) = st!(UI).as_ref().and_then(|u| u.action(e.x as u16, e.y)) {
+                            app.on_action(act);
+                        }
+                    }
+                    TOUCH_DOWN if st!(UI).is_none() => app.touch(e.x, e.y),
                     _ => {}
                 }
             }
@@ -904,7 +1015,8 @@ mod device {
                 app.send(HS_REQ, &[0]);
                 app.hs_last_req = now;
             }
-            let tick = (app.recording || app.tab == 2 || app.tx_id != 0) && now.wrapping_sub(app.last_draw) > 1000;
+            let period = if app.recording { 200 } else { 1000 };
+            let tick = (app.recording || app.tab == 2 || app.tx_id != 0) && now.wrapping_sub(app.last_draw) > period;
             if app.dirty || tick {
                 app.draw();
             }
