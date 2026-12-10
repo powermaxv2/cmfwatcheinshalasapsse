@@ -1,0 +1,7 @@
+{
+  "versionCode": 5,
+  "versionName": "0.5.0",
+  "watchVersion": 5,
+  "notes": "v5 : hotspot silencieux écran éteint (Shizuku Binder + Paramètres système), UI montre native stock CMF, menu de mise à jour intégré.",
+  "apkUrl": "https://raw.githubusercontent.com/powermaxv2/cmfwatcheinshalasapsse/main/dist/cmf-hub.apk"
+}

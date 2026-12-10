@@ -59,7 +59,42 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         TextButton(back) { Text("← Retour") }
-        Text("CMF Hub", fontSize = 28.sp, fontWeight = FontWeight.Bold)
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text("CMF Hub", fontSize = 28.sp, fontWeight = FontWeight.Bold)
+            OutlinedButton({ scope.launch { HubUpdater.check() } }, enabled = !HubUpdater.checking && HubUpdater.progress == null) {
+                Text(if (HubUpdater.hasUpdate) "MAJ dispo !" else "Vérifier MAJ")
+            }
+        }
+
+        // ---- Self-Update Card (checks GitHub dist/version.json & installs APK in-app) ----
+        Card(Modifier.fillMaxWidth()) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Mise à jour · v${tools.fmc.companion.BuildConfig.VERSION_NAME} (build ${tools.fmc.companion.BuildConfig.VERSION_CODE})",
+                    fontWeight = FontWeight.Bold,
+                )
+                HubUpdater.status?.let { Text(it, fontSize = 13.sp) }
+                HubUpdater.remote?.takeIf { it.notes.isNotEmpty() && HubUpdater.hasUpdate }?.let {
+                    Text(it.notes, fontSize = 13.sp, color = Color(0xFF1565C0))
+                }
+                HubUpdater.progress?.let { p ->
+                    LinearProgressIndicator({ p }, Modifier.fillMaxWidth())
+                    if (HubUpdater.progressText.isNotEmpty()) Text(HubUpdater.progressText, fontSize = 12.sp)
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(
+                        { scope.launch { HubUpdater.check() } },
+                        enabled = !HubUpdater.checking && HubUpdater.progress == null,
+                    ) { Text(if (HubUpdater.checking) "Vérification…" else "Vérifier les mises à jour") }
+                    if (HubUpdater.hasUpdate) {
+                        Button(
+                            { scope.launch { HubUpdater.downloadAndInstall(ctx) } },
+                            enabled = HubUpdater.progress == null,
+                        ) { Text("Installer la MAJ") }
+                    }
+                }
+            }
+        }
 
         // ---- Live BLE Watch Link Status Card ----
         Card(Modifier.fillMaxWidth()) {
