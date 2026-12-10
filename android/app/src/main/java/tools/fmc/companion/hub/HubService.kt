@@ -36,7 +36,7 @@ object HubService {
         val b = m.copyOfRange(3, m.size)
         when (m[2].toInt() and 255) {
             Hub.HELLO -> Hotspot.report(ctx, s)
-            Hub.LIST_REQ -> { if (tracks.isEmpty()) tracks = withContext(Dispatchers.IO) { scan(ctx) }; list(s, if (b.size >= 2) Hub.rd16(b, 0) else 0) }
+            Hub.LIST_REQ -> { val off = if (b.size >= 2) Hub.rd16(b, 0) else 0; if (off == 0 || tracks.isEmpty()) tracks = withContext(Dispatchers.IO) { scan(ctx) }; list(s, off) }
             Hub.PLAY -> play(ctx, s, Hub.rd16(b, 0))
             Hub.CTRL -> when (b.firstOrNull()?.toInt()) {
                 0 -> { paused = !paused; s.out(Hub.frame(Hub.STATE, byteArrayOf(if (paused) 2 else 1), title().toByteArray())) }
@@ -48,7 +48,7 @@ object HubService {
             Hub.CREDIT -> consumed = Hub.rd16(b, 0).let { c -> c } .also { creditRoom = b.getOrNull(2)?.toInt()?.and(255) ?: 0 }
             Hub.REC_META, Hub.REC_CHUNK, Hub.REC_END -> record(ctx, s, m[2].toInt() and 255, b)
             Hub.HS_REQ -> Hotspot.report(ctx, s)
-            Hub.HS_TOGGLE -> scope.launch { Hotspot.toggle(ctx, b.firstOrNull()?.toInt() ?: 2); runCatching { Hotspot.report(ctx, s) } }
+            Hub.HS_TOGGLE -> scope.launch { Hotspot.toggle(ctx, b.firstOrNull()?.toInt() ?: 2); runCatching { Hotspot.report(ctx, s) }; delay(1500); runCatching { Hotspot.report(ctx, s) } }
         }
     }
 
@@ -71,7 +71,11 @@ object HubService {
         .replace(Regex("\\p{M}+"), "").map { if (it.code in 32..126) it else '?' }.joinToString("").take(40)
 
     private suspend fun list(s: KSession, off: Int) {
-        for (i in off until minOf(off + 4, tracks.size))
+        if (tracks.isEmpty()) {
+            s.out(Hub.frame(Hub.ITEM, Hub.u16(0), Hub.u16(0)))
+            return
+        }
+        for (i in off until minOf(off + 8, tracks.size))
             s.out(Hub.frame(Hub.ITEM, Hub.u16(i), Hub.u16(tracks.size), tracks[i].title.toByteArray()))
     }
 

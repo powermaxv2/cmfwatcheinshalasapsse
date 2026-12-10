@@ -80,11 +80,14 @@ class RpcService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+        tools.fmc.companion.hub.Hotspot.registerReceiver(this)
+        tools.fmc.companion.hub.HubLink.update(serviceRunning = true, status = "Connexion BLE…")
         if (job == null) job = scope.launch { run() }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        tools.fmc.companion.hub.HubLink.update(serviceRunning = false, bleConnected = false, status = "Arrêté")
         scope.cancel()
         super.onDestroy()
     }
@@ -107,6 +110,7 @@ class RpcService : Service() {
                 }
                 Log.i(TAG, "listening")
                 DevLog.log(this, "listening")
+                tools.fmc.companion.hub.HubLink.update(serviceRunning = true, bleConnected = true, status = "Connecté")
                 // the watch is back (a restart, a reconnect): the Watch tab and Firmware page read it again
                 WatchLink.back.tryEmit(Unit)
                 listen(session, phone)
@@ -115,10 +119,12 @@ class RpcService : Service() {
             } catch (e: Exception) {
                 Log.w(TAG, "link: ${e.message}")
                 DevLog.log(this, "link: ${e.message}")
+                tools.fmc.companion.hub.HubLink.update(bleConnected = false, status = "Déconnecté: ${e.message}")
             } finally {
                 link.disconnect()
             }
-            delay(30_000)
+            tools.fmc.companion.hub.HubLink.update(bleConnected = false, status = "Reconnexion…")
+            delay(5_000)
         }
     }
 
@@ -138,9 +144,17 @@ class RpcService : Service() {
                 continue
             }
             if (tools.fmc.companion.hub.Hub.isHub(m)) {
-                val hp = names[slot] ?: kLock.withLock { packageIn(s, slot) }?.also { names[slot] = it }
-                if (hp == tools.fmc.companion.hub.Hub.PACKAGE) {
-                    try { tools.fmc.companion.hub.HubService.handle(this, s, m) } catch (e: WireError) { throw e } catch (e: Exception) { Log.w(TAG, "hub: $e") }
+                val cmd = m[2].toInt() and 0xFF
+                tools.fmc.companion.hub.HubLink.update(bleConnected = true, bumpRx = true, lastEvent = "rx 0x%02X".format(cmd))
+                DevLog.log(this, "cmf-hub rx 0x%02X (%dB)".format(cmd, m.size))
+                try {
+                    tools.fmc.companion.hub.HubService.handle(this, s, m)
+                } catch (e: WireError) {
+                    DevLog.log(this, "cmf-hub wire err: ${e.message}")
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "hub: $e")
+                    DevLog.log(this, "cmf-hub err: ${e.message}")
                 }
                 continue
             }

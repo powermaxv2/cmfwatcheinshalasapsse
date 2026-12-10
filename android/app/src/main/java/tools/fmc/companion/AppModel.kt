@@ -198,7 +198,7 @@ class AppModel(app: Application) : AndroidViewModel(app) {
     /** Bumped after each read or change of the faces on the watch: what shows them reads them again. */
     var facesRead by mutableStateOf(0)
 
-    var services by mutableStateOf(prefs.getBoolean("services", false))
+    var services by mutableStateOf(prefs.getBoolean("services", true))
         private set
 
     /** The miniapp services' foreground service (RpcService); on again at every launch while switched on. */

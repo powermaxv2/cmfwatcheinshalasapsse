@@ -15,7 +15,7 @@ mod device {
     use crate::logic::*;
     use cmf_wp2_app::adpcm;
     use cmf_wp2_app::mic::Voice;
-    use crate::ui::{Action, Ui, View};
+    use crate::ui::{Action, Screen, Ui, View};
     use cmf_wp2_app::{Api, BUTTON, CROWN, LV, PAUSE, RESUME, TOUCH_DOWN};
 
     cmf_wp2_app::entry!(main);
@@ -66,12 +66,16 @@ mod device {
     struct App {
         api: &'static Api,
         tab: u8,
+        screen: Screen,
+        phone_heard: bool,
+        last_hello: u32,
+        crown_acc: i16,
         dirty: bool,
         last_draw: u32,
         status: &'static str,
         // music
-        titles: [[u8; 24]; 4],
-        title_len: [u8; 4],
+        titles: [[u8; 28]; 8],
+        title_len: [u8; 8],
         list_n: u8,
         sel_row: u8,
         list_off: u16,
@@ -136,11 +140,15 @@ mod device {
         App {
             api,
             tab: 0,
+            screen: Screen::Home,
+            phone_heard: false,
+            last_hello: 0,
+            crown_acc: 0,
             dirty: true,
             last_draw: 0,
             status: "",
-            titles: [[0; 24]; 4],
-            title_len: [0; 4],
+            titles: [[0; 28]; 8],
+            title_len: [0; 8],
             list_n: 0,
             sel_row: 0,
             list_off: 0,
@@ -217,11 +225,15 @@ mod device {
 
         fn on_msg(&mut self, m: &[u8]) {
             let Some((cmd, b)) = parse(m) else { return };
+            self.phone_heard = true;
+            self.dirty = true;
             match cmd {
                 ITEM => {
                     if let (Some(idx), Some(total)) = (u16le(b, 0), u16le(b, 2)) {
                         let slot = (idx.wrapping_sub(self.list_off)) as usize;
-                        if slot < 4 {
+                        if total == 0 {
+                            self.list_n = 0;
+                        } else if slot < 8 {
                             self.title_len[slot] = put(&mut self.titles[slot], &b[4..]);
                             self.list_n = self.list_n.max(slot as u8 + 1);
                         }
@@ -229,7 +241,7 @@ mod device {
                         self.dirty = true;
                     }
                 }
-                OPEN => self.open_track(b),
+                OPEN => { self.open_track(b); if self.audio_open { self.screen = Screen::MusicPlay; } }
                 ADPCM => {
                     if b.len() > 2 && self.count < RING && self.audio_open {
                         let blk = &b[2..];
@@ -245,6 +257,9 @@ mod device {
                 STATE => {
                     if let Some(&s) = b.first() {
                         self.state = s;
+                        if s == 0 && self.screen == Screen::MusicPlay {
+                            self.screen = Screen::MusicList;
+                        }
                         if b.len() > 1 {
                             self.playing_len = put(&mut self.playing_title, &b[1..]);
                         }
@@ -612,7 +627,7 @@ mod device {
 
         fn touch_music(&mut self, x: i16, y: i16) {
             if self.state == 0 {
-                for i in 0..self.list_n as usize {
+                for i in 0..(self.list_n as usize).min(4) {
                     if inside(x, y, 70, 134 + 46 * i as i16, 326, 40) {
                         let idx = self.list_off + i as u16;
                         self.send(PLAY, &idx.to_le_bytes());
@@ -663,90 +678,84 @@ mod device {
             }
         }
 
-        fn switch_tab(&mut self, t: u8) {
-            self.tab = t % 3;
-            self.scroll = 0;
-            self.hs_view = 0;
-            if self.tab == 0 && self.list_n == 0 {
-                self.send(LIST_REQ, &self.list_off.to_le_bytes());
-            }
-            if self.tab == 2 {
-                self.send(HS_REQ, &[0]);
-                self.hs_last_req = self.api.now();
+        fn go(&mut self, scr: Screen) {
+            self.screen = scr;
+            self.crown_acc = 0;
+            match scr {
+                Screen::MusicList => {
+                    self.tab = 0;
+                    if self.state != 0 {
+                        self.screen = Screen::MusicPlay;
+                    } else if self.list_n == 0 {
+                        self.send(LIST_REQ, &self.list_off.to_le_bytes());
+                    }
+                }
+                Screen::MusicPlay => { self.tab = 0; }
+                Screen::Rec => { self.tab = 1; }
+                Screen::Hotspot => {
+                    self.tab = 2;
+                    self.send(HS_REQ, &[0]);
+                    self.hs_last_req = self.api.now();
+                }
+                Screen::Home => {
+                    self.send(HS_REQ, &[0]);
+                    self.hs_last_req = self.api.now();
+                }
             }
             self.dirty = true;
         }
 
         fn crown(&mut self, d: i16) {
-            if d == 0 {
+            // In LVGL mode, stock::page + b.knob(page) handles smooth native scrolling on Home, MusicList, Hotspot.
+            // We ONLY intercept crown for MusicPlay volume, with a 3-detent accumulator so it is never jumpy.
+            if st!(UI).is_some() {
+                if self.screen == Screen::MusicPlay && d != 0 {
+                    self.crown_acc = self.crown_acc.saturating_add(d);
+                    let steps = self.crown_acc / 3;
+                    if steps != 0 {
+                        self.crown_acc -= steps * 3;
+                        self.volume = (i16::from(self.volume) + steps * 5).clamp(0, 100) as u8;
+                        self.dirty = true;
+                    }
+                }
                 return;
             }
-            match self.tab {
-                0 if self.state != 0 => {
-                    self.volume = (i16::from(self.volume) + d * 5).clamp(0, 100) as u8;
-                    self.dirty = true;
-                }
-                0 => {
-                    if self.list_n == 0 {
-                        if d > 0 { self.switch_tab(1); } else { self.switch_tab(2); }
-                        return;
-                    }
-                    let vis = (self.list_n as i16).min(3);
-                    let next = i16::from(self.sel_row) + if d > 0 { 1 } else { -1 };
-                    if next >= vis {
-                        if self.list_off + 3 < self.list_total {
-                            self.sel_row = 0;
-                            self.page(self.list_off + 3);
-                        }
-                    } else if next < 0 {
-                        if self.list_off >= 3 {
-                            self.sel_row = 2;
-                            self.page(self.list_off - 3);
-                        }
-                    } else {
-                        self.sel_row = next as u8;
-                        self.dirty = true;
-                    }
-                }
-                1 if !self.recording => {
-                    if d > 0 { self.switch_tab(2); } else { self.switch_tab(0); }
-                }
-                2 => {
-                    if self.hs_view == 0 {
-                        if d > 0 && self.hs_on {
-                            self.hs_view = 1;
-                            self.scroll = 0;
-                            self.dirty = true;
-                        } else if d < 0 {
-                            self.switch_tab(1);
-                        }
-                    } else if d < 0 && self.scroll == 0 {
-                        self.hs_view = 0;
-                        self.dirty = true;
-                    } else {
-                        let max = self.client_n.saturating_sub(2);
-                        self.scroll = (self.scroll as i32 + if d > 0 { 1 } else { -1 }).clamp(0, max as i32) as usize;
-                        self.dirty = true;
-                    }
-                }
-                _ => {}
+            if self.tab == 0 && self.state != 0 {
+                self.volume = (i16::from(self.volume) + d * 4).clamp(0, 100) as u8;
+                self.dirty = true;
             }
         }
 
         fn on_action(&mut self, a: Action) {
             match a {
-                Action::NextTab => self.switch_tab(self.tab + 1),
+                Action::Open(scr) => self.go(scr),
+                Action::Back => {
+                    if self.screen == Screen::MusicPlay {
+                        self.go(Screen::Home);
+                    } else {
+                        self.go(Screen::Home);
+                    }
+                }
+                Action::RetryLink => {
+                    self.send(HELLO, &[1]);
+                    self.send(HS_REQ, &[0]);
+                    self.send(LIST_REQ, &self.list_off.to_le_bytes());
+                    self.last_hello = self.api.now();
+                }
                 Action::PlayRow(i) if i < self.list_n as usize => {
-                    self.sel_row = i as u8;
                     let idx = self.list_off + i as u16;
                     self.send(PLAY, &idx.to_le_bytes());
                 }
+                Action::PrevPage if self.list_off >= 8 => self.page(self.list_off - 8),
+                Action::NextPage if self.list_off + 8 < self.list_total => self.page(self.list_off + 8),
                 Action::PrevTrack => { self.send(CTRL, &[CTRL_PREV]); }
                 Action::PlayPause => { self.send(CTRL, &[CTRL_PAUSE]); }
                 Action::NextTrack => { self.send(CTRL, &[CTRL_NEXT]); }
                 Action::StopMusic => {
                     self.send(CTRL, &[CTRL_STOP]);
                     self.stop_music();
+                    self.screen = Screen::MusicList;
+                    self.dirty = true;
                 }
                 Action::RecToggle => {
                     if self.recording { self.finish_recording(); } else { self.start_recording(); }
@@ -757,17 +766,13 @@ mod device {
                     self.dirty = true;
                 }
                 Action::HsToggle => {
-                    self.send(HS_TOGGLE, &[2]);
+                    if !self.phone_heard || !self.hs_known {
+                        self.send(HELLO, &[1]);
+                        self.send(HS_REQ, &[0]);
+                    } else {
+                        self.send(HS_TOGGLE, &[2]);
+                    }
                     self.hs_last_req = self.api.now();
-                }
-                Action::HsClients => {
-                    self.hs_view = 1;
-                    self.scroll = 0;
-                    self.dirty = true;
-                }
-                Action::HsBack => {
-                    self.hs_view = 0;
-                    self.dirty = true;
                 }
                 _ => {}
             }
@@ -780,17 +785,18 @@ mod device {
                     str_of(&self.titles[0], self.title_len[0]),
                     str_of(&self.titles[1], self.title_len[1]),
                     str_of(&self.titles[2], self.title_len[2]),
+                    str_of(&self.titles[3], self.title_len[3]),
+                    str_of(&self.titles[4], self.title_len[4]),
+                    str_of(&self.titles[5], self.title_len[5]),
+                    str_of(&self.titles[6], self.title_len[6]),
+                    str_of(&self.titles[7], self.title_len[7]),
                 ];
                 let playing = str_of(&self.playing_title, self.playing_len);
-                let mut cli_pairs = [("", 0u32); 2];
-                let mut cli_shown = 0usize;
-                for j in 0..2 {
-                    let idx = self.scroll + j;
-                    if idx < self.client_n {
-                        let c = &self.clients[idx];
-                        cli_pairs[cli_shown] = (str_of(&c.name, c.len), c.secs);
-                        cli_shown += 1;
-                    }
+                let mut cli_pairs = [("", 0u32); 8];
+                let n_cli = self.client_n.min(8);
+                for j in 0..n_cli {
+                    let c = &self.clients[j];
+                    cli_pairs[j] = (str_of(&c.name, c.len), c.secs);
                 }
                 let rec_secs = if self.recording {
                     self.api.now().wrapping_sub(self.rec_start) / 1000
@@ -803,11 +809,11 @@ mod device {
                     0
                 };
                 let view = View {
-                    tab: self.tab,
+                    screen: self.screen,
+                    phone_heard: self.phone_heard,
                     status: self.status,
                     titles: &titles,
-                    list_n: self.list_n.min(3),
-                    sel_row: self.sel_row.min(2),
+                    list_n: self.list_n.min(8),
                     list_off: self.list_off,
                     list_total: self.list_total,
                     state: self.state,
@@ -819,7 +825,6 @@ mod device {
                     memos_n: self.index.n,
                     tx_active: self.tx_id != 0,
                     tx_pct,
-                    hs_view: self.hs_view,
                     hs_known: self.hs_known,
                     hs_on: self.hs_on,
                     hs_backend: self.hs_backend,
@@ -829,7 +834,7 @@ mod device {
                     hs_limit_kb: self.hs_limit_kb,
                     hs_alert: self.hs_alert,
                     clients: &cli_pairs,
-                    clients_shown: cli_shown,
+                    client_n: n_cli,
                 };
                 ui.sync(&view);
                 self.dirty = false;
@@ -868,7 +873,7 @@ mod device {
                     center(api, 220, "Ouvre CMF Hub sur", DIM);
                     center(api, 244, "le telephone", DIM);
                 }
-                for i in 0..self.list_n as usize {
+                for i in 0..(self.list_n as usize).min(4) {
                     let y = 134 + 46 * i as i16;
                     api.rect(70, y, 326, 40, PANEL);
                     api.text(84, y + 12, txt(&self.titles[i][..self.title_len[i] as usize]), FG);
@@ -1012,6 +1017,7 @@ mod device {
 
     fn main(api: &'static Api) -> i32 {
         let app = unsafe { &mut *core::ptr::addr_of_mut!(APP) }.insert(new_app(api));
+        api.own_back(true);
         *st!(UI) = api.lv().and_then(Ui::new);
         let blob = st!(BLOB);
         let n = api.load(blob);
@@ -1020,6 +1026,8 @@ mod device {
         }
         app.send(HELLO, &[1]);
         app.send(LIST_REQ, &[0, 0]);
+        app.send(HS_REQ, &[0]);
+        app.last_hello = api.now();
         app.start_tx();
         let mut was_hs_alert = false;
         loop {
@@ -1030,7 +1038,13 @@ mod device {
             }
             if let Some(e) = api.event(wait as u32) {
                 match e.kind {
-                    BUTTON => break,
+                    BUTTON => {
+                        if st!(UI).is_some() && app.screen != Screen::Home {
+                            app.go(Screen::Home);
+                        } else {
+                            break;
+                        }
+                    }
                     PAUSE => {
                         app.finish_recording();
                         if app.state != 0 {
@@ -1044,6 +1058,9 @@ mod device {
                                 _ => {}
                             }
                         }
+                        app.send(HELLO, &[1]);
+                        app.send(HS_REQ, &[0]);
+                        app.last_hello = api.now();
                         app.dirty = true;
                     }
                     CROWN => app.crown(e.delta),
@@ -1072,7 +1089,12 @@ mod device {
             app.rec_step();
             app.tx_step();
             let now = api.now();
-            if app.tab == 2 && now.wrapping_sub(app.hs_last_req) > 3000 {
+            if !app.phone_heard && now.wrapping_sub(app.last_hello) > 2500 {
+                app.send(HELLO, &[1]);
+                app.send(HS_REQ, &[0]);
+                app.last_hello = now;
+            }
+            if (app.screen == Screen::Hotspot || app.screen == Screen::Home) && now.wrapping_sub(app.hs_last_req) > 3000 {
                 app.send(HS_REQ, &[0]);
                 app.hs_last_req = now;
             }
