@@ -13,7 +13,7 @@ import rikka.shizuku.Shizuku
 import tools.fmc.companion.BuildConfig
 
 private const val TAG = "CmfTetherClient"
-private const val CONTRACT_VER = 1
+private const val CONTRACT_VER = 2
 
 /** Binds and talks to HubTetherUserService inside Shizuku's UID 2000 shell process. */
 object TetherUserClient {
@@ -64,6 +64,8 @@ object TetherUserClient {
         }
         withTimeoutOrNull(6_000) { d.await() }
     }
+
+    suspend fun warmUp() { runCatching { getService() } }
 
     suspend fun startHotspot(): Pair<Boolean, String> {
         val svc = getService() ?: return false to "Shizuku UserService indisponible"

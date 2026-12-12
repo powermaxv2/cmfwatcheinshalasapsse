@@ -48,7 +48,7 @@ object HubService {
             Hub.CREDIT -> consumed = Hub.rd16(b, 0).let { c -> c } .also { creditRoom = b.getOrNull(2)?.toInt()?.and(255) ?: 0 }
             Hub.REC_META, Hub.REC_CHUNK, Hub.REC_END -> record(ctx, s, m[2].toInt() and 255, b)
             Hub.HS_REQ -> Hotspot.report(ctx, s)
-            Hub.HS_TOGGLE -> scope.launch { Hotspot.toggle(ctx, b.firstOrNull()?.toInt() ?: 2); runCatching { Hotspot.report(ctx, s) }; delay(1500); runCatching { Hotspot.report(ctx, s) } }
+            Hub.HS_TOGGLE -> scope.launch { Hotspot.toggle(ctx, b.firstOrNull()?.toInt() ?: 2); runCatching { Hotspot.report(ctx, s) }; delay(1200); runCatching { Hotspot.report(ctx, s) } }
         }
     }
 

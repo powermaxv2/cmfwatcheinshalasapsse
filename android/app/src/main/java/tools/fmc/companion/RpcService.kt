@@ -111,6 +111,7 @@ class RpcService : Service() {
                 Log.i(TAG, "listening")
                 DevLog.log(this, "listening")
                 tools.fmc.companion.hub.HubLink.update(serviceRunning = true, bleConnected = true, status = "Connecté")
+                scope.launch { tools.fmc.companion.hub.TetherUserClient.warmUp() }
                 // the watch is back (a restart, a reconnect): the Watch tab and Firmware page read it again
                 WatchLink.back.tryEmit(Unit)
                 listen(session, phone)

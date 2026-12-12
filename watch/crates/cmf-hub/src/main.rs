@@ -122,6 +122,8 @@ mod device {
         // hotspot
         hs_known: bool,
         hs_on: bool,
+        hs_busy: bool,
+        hs_busy_at: u32,
         hs_backend: u8,
         hs_n: u8,
         hs_dur: u32,
@@ -193,6 +195,8 @@ mod device {
             tx_retries: 0,
             hs_known: false,
             hs_on: false,
+            hs_busy: false,
+            hs_busy_at: 0,
             hs_backend: 0,
             hs_n: 0,
             hs_dur: 0,
@@ -288,6 +292,7 @@ mod device {
                             || kb != self.hs_kb
                             || lim != self.hs_limit_kb
                             || alert != self.hs_alert;
+                        let prev_on = self.hs_on;
                         self.hs_known = true;
                         self.hs_on = on;
                         self.hs_backend = backend;
@@ -300,7 +305,12 @@ mod device {
                             self.vib_off = Some(self.api.now().wrapping_add(300));
                         }
                         self.hs_alert = alert;
+                        let was_busy = self.hs_busy;
+                        if self.hs_busy && (on != prev_on || self.api.now().wrapping_sub(self.hs_busy_at) > 1500) {
+                            self.hs_busy = false;
+                        }
                         self.client_n = self.client_n.min(n as usize);
+                        if was_busy && !self.hs_busy { self.dirty = true; }
                         if changed {
                             self.dirty = true;
                         }
@@ -807,8 +817,12 @@ mod device {
                     if !self.phone_heard || !self.hs_known {
                         self.send(HELLO, &[1]);
                         self.send(HS_REQ, &[0]);
-                    } else {
-                        self.send(HS_TOGGLE, &[2]);
+                    } else if !self.hs_busy {
+                        let want: u8 = if self.hs_on { 0 } else { 1 };
+                        self.hs_busy = true;
+                        self.hs_busy_at = self.api.now();
+                        self.send(HS_TOGGLE, &[want]);
+                        self.dirty = true;
                     }
                     self.hs_last_req = self.api.now();
                 }
@@ -865,6 +879,7 @@ mod device {
                     tx_pct,
                     hs_known: self.hs_known,
                     hs_on: self.hs_on,
+                    hs_busy: self.hs_busy,
                     hs_backend: self.hs_backend,
                     hs_n: self.hs_n,
                     hs_dur: self.hs_dur,
@@ -1131,7 +1146,12 @@ mod device {
                 app.send(HS_REQ, &[0]);
                 app.last_hello = now;
             }
-            if (app.screen == Screen::Hotspot || app.screen == Screen::Home) && now.wrapping_sub(app.hs_last_req) > 3000 {
+            if app.hs_busy && now.wrapping_sub(app.hs_busy_at) > 8000 {
+                app.hs_busy = false;
+                app.dirty = true;
+            }
+            let hs_poll = if app.hs_busy { 1000 } else { 3000 };
+            if (app.screen == Screen::Hotspot || app.screen == Screen::Home) && now.wrapping_sub(app.hs_last_req) > hs_poll {
                 app.send(HS_REQ, &[0]);
                 app.hs_last_req = now;
             }

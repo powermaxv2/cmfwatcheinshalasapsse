@@ -70,6 +70,7 @@ pub struct View<'a> {
     // hotspot
     pub hs_known: bool,
     pub hs_on: bool,
+    pub hs_busy: bool,
     pub hs_backend: u8, // 0 = none, 1 = Shizuku, 2 = Accessibility
     pub hs_n: u8,
     pub hs_dur: u32,
@@ -748,7 +749,10 @@ impl Ui {
             return;
         }
 
-        if v.hs_alert != 0 {
+        if v.hs_busy {
+            let _ = self.b.style(self.h_btn, Prop::BgColor, 0, ROW_PRESSED);
+            let _ = self.b.text(self.h_btn_lbl, if v.hs_on { "Arret..." } else { "Lancement..." });
+        } else if v.hs_alert != 0 {
             let _ = self.b.style(self.h_btn, Prop::BgColor, 0, RED);
             let _ = self.b.text(self.h_btn_lbl, "Seuil depasse");
         } else if v.hs_on {

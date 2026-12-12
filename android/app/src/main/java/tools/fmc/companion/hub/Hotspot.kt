@@ -87,6 +87,8 @@ object Hotspot {
     val snapshot = mutableStateOf(Snapshot())
 
     @Volatile private var apBroadcastOn: Boolean? = null
+    @Volatile private var lastToggleOn: Boolean? = null
+    @Volatile private var lastToggleAt = 0L
     private var receiverRegistered = false
     private var startedAt = 0L
     private var baseIfaceBytes = 0L
@@ -255,11 +257,13 @@ object Hotspot {
             val (ok, detail) = if (want) TetherUserClient.startHotspot() else TetherUserClient.stopHotspot()
             DevLog.log(ctx, "UserService(want=$want) -> ok=$ok $detail")
             if (ok) {
-                delay(1200)
+                lastToggleOn = want
+                lastToggleAt = System.currentTimeMillis()
                 startedAt = if (want) System.currentTimeMillis() else 0L
                 baseIfaceBytes = 0L
                 baseMobileBytes = if (want) mobileBytes() else 0L
-                snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé en veille (Shizuku)" else "Coupé en veille (Shizuku)")
+                snapshot.value = snapshot.value.copy(on = want, lastInfo = if (want) "Activé (Shizuku)" else "Coupé (Shizuku)")
+                delay(250)
                 refreshLocal(ctx)
                 return@withContext
             }
@@ -328,7 +332,9 @@ object Hotspot {
         val net = if (shiz) TetherUserClient.readStats() else null
 
         val (localOn, localIface) = isOnLocal(ctx)
-        val on = (net?.on == true) || localOn
+        val recent = (System.currentTimeMillis() - lastToggleAt) < 8_000L
+        val rawOn = (net?.on == true) || localOn
+        val on = if (recent && lastToggleOn != null) (if (rawOn == lastToggleOn) { lastToggleOn = null; rawOn } else lastToggleOn!!) else rawOn
         val iface = net?.iface ?: localIface
 
         val curIfBytes = if (on) {
