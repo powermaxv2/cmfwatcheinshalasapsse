@@ -13,7 +13,7 @@ import rikka.shizuku.Shizuku
 import tools.fmc.companion.BuildConfig
 
 private const val TAG = "CmfTetherClient"
-private const val CONTRACT_VER = 2
+private const val CONTRACT_VER = 3
 
 /** Binds and talks to HubTetherUserService inside Shizuku's UID 2000 shell process. */
 object TetherUserClient {
@@ -21,7 +21,7 @@ object TetherUserClient {
         val on: Boolean,
         val iface: String?,
         val bytes: Long,
-        val clients: List<Pair<String, String>>, // (mac, ip)
+        val clients: List<Triple<String, String, String?>>, // (mac, ip, hostname)
     )
 
     private val lock = Mutex()
@@ -95,11 +95,11 @@ object TetherUserClient {
             val o = JSONObject(svc.readNetSnapshot())
             if (!o.optBoolean("ok", false)) return null
             val arr = o.optJSONArray("clients")
-            val cl = mutableListOf<Pair<String, String>>()
+            val cl = mutableListOf<Triple<String, String, String?>>()
             if (arr != null) {
                 for (i in 0 until arr.length()) {
                     val c = arr.getJSONObject(i)
-                    cl += c.optString("mac") to c.optString("ip")
+                    cl += Triple(c.optString("mac"), c.optString("ip"), c.optString("name", "").ifEmpty { null })
                 }
             }
             NetStats(

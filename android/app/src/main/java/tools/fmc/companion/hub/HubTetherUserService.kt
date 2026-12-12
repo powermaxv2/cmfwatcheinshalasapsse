@@ -20,11 +20,118 @@ private const val TETHERING_WIFI = 0
 private const val WIFI_AP_STATE_ENABLING = 12
 private const val WIFI_AP_STATE_ENABLED = 13
 
+/** Pure parsers for dumpsys / ip neigh output, unit-tested on the host. */
+internal object NetParsers {
+    data class ParsedClient(val mac: String, val ip: String, val name: String?)
+
+    private val IFACE_RE = Regex("^(ap|softap|swlan|sap|wlan[1-9]|ap_br_|tether).*")
+    private val MAC_RE = Regex("([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}")
+
+    /** Extracts the real SoftAP interface name from dumpsys wifi / dumpsys tethering. */
+    fun extractSoftApIface(wifiDump: String, tetherDump: String): String? {
+        // dumpsys wifi: "mApInterfaceName: wlan2" or "mApInterfaceName=ap0" or "SoftApManager ... iface=swlan0"
+        Regex("(?:mApInterfaceName|apInterfaceName|SoftApIface|interfaceName)\\s*[:=]\\s*([a-zA-Z0-9_.-]+)")
+            .find(wifiDump)?.groupValues?.getOrNull(1)?.takeIf { it != "null" && it.isNotBlank() }?.let { return it }
+        // dumpsys tethering: "Tethered: [ap0]" or "IpServer[wlan2]" in Tethered state
+        Regex("Tethered:\\s*\\[([^\\]]+)\\]").find(tetherDump)?.groupValues?.getOrNull(1)?.let { inside ->
+            inside.split(',').map { it.trim() }.firstOrNull { it.isNotEmpty() && !it.startsWith("rndis") && !it.startsWith("bt-") }
+                ?.let { return it }
+        }
+        return null
+    }
+
+    /**
+     * Parses actual associated SoftAp clients from `dumpsys tethering` / `dumpsys wifi`.
+     * Returns null if neither dump contained a recognizable client section (so caller may fall back to subnet-filtered ip neigh).
+     */
+    fun extractDumpClients(wifiDump: String, tetherDump: String): List<ParsedClient>? {
+        val byMac = LinkedHashMap<String, ParsedClient>()
+        var sawSection = false
+
+        // 1. dumpsys tethering: TetheredClient{macAddress=aa:bb:cc:dd:ee:ff, addresses=[AddressInfo{address=192.168.x.y/32, hostname=iPhone}]}
+        for (line in tetherDump.lineSequence()) {
+            if ("TetheredClient" in line) {
+                sawSection = true
+                val mac = MAC_RE.find(line)?.value?.lowercase() ?: continue
+                val ip = Regex("(\\d+\\.\\d+\\.\\d+\\.\\d+)").find(line)?.value.orEmpty()
+                val host = Regex("hostname=([^,}\\]]+)").find(line)?.groupValues?.getOrNull(1)?.trim()
+                    ?.takeIf { it.isNotEmpty() && it != "null" }
+                byMac[mac] = ParsedClient(mac, ip, host)
+            }
+        }
+
+        // 2. dumpsys wifi: mConnectedClients / mConnectedClientWithApInfoMap / numAssociatedStations
+        val numMatch = Regex("(?:mNumConnectedClients|numAssociatedStations|connectedClients)\\s*[:=]\\s*(\\d+)")
+            .find(wifiDump)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (numMatch != null) {
+            sawSection = true
+            if (numMatch == 0 && byMac.isEmpty()) return emptyList()
+        }
+        for (line in wifiDump.lineSequence()) {
+            if ("WifiClient{" in line || "Client{" in line) {
+                sawSection = true
+                val mac = MAC_RE.find(line)?.value?.lowercase() ?: continue
+                if (mac !in byMac) byMac[mac] = ParsedClient(mac, "", null)
+            }
+        }
+
+        // 3. Also enrich with DHCP lease hostnames from dumpsys tethering (e.g. "aa:bb:cc:dd:ee:ff 192.168.x.y hostname")
+        if (byMac.isNotEmpty()) {
+            for (line in tetherDump.lineSequence()) {
+                val mac = MAC_RE.find(line)?.value?.lowercase() ?: continue
+                val cur = byMac[mac] ?: continue
+                if (cur.name == null) {
+                    val host = Regex("hostname[=:]\\s*([^,}\\s]+)").find(line)?.groupValues?.getOrNull(1)
+                        ?.takeIf { it.isNotEmpty() && it != "null" }
+                    if (host != null) byMac[mac] = cur.copy(name = host)
+                }
+            }
+        }
+
+        return if (sawSection) byMac.values.toList() else null
+    }
+
+    /**
+     * Parses `ip neigh show dev <iface>`, strictly keeping ONLY active entries (REACHABLE/DELAY/PROBE, NEVER STALE!)
+     * whose IPv4 falls inside the hotspot interface's own subnet (eliminating all old home-Wi-Fi neighbors!).
+     */
+    fun parseActiveNeigh(neighOutput: String, selfIpv4: String?, iface: String): List<ParsedClient> {
+        val selfPrefix = selfIpv4?.substringBefore('/')?.let { ip ->
+            val parts = ip.split('.')
+            if (parts.size == 4) "${parts[0]}.${parts[1]}.${parts[2]}." else null
+        }
+        val selfAddr = selfIpv4?.substringBefore('/')
+        val out = LinkedHashMap<String, ParsedClient>()
+        for (raw in neighOutput.lineSequence()) {
+            val l = raw.trim()
+            if ("lladdr" !in l) continue
+            // Strictly require active reachability — NEVER STALE, FAILED, INCOMPLETE, PERMANENT
+            val active = "REACHABLE" in l || "DELAY" in l || "PROBE" in l
+            if (!active) continue
+            val f = l.split(Regex("\\s+"))
+            val ip = f.firstOrNull() ?: continue
+            if (':' in ip) continue // skip IPv6 link-local duplicates
+            if (selfAddr != null && ip == selfAddr) continue
+            if (selfPrefix != null && !ip.startsWith(selfPrefix)) continue
+            val devIdx = f.indexOf("dev")
+            if (devIdx >= 0 && devIdx + 1 < f.size && f[devIdx + 1] != iface) continue
+            val llIdx = f.indexOf("lladdr")
+            if (llIdx < 0 || llIdx + 1 >= f.size) continue
+            val mac = f[llIdx + 1].lowercase()
+            if (mac == "00:00:00:00:00:00") continue
+            out[mac] = ParsedClient(mac, ip, null)
+        }
+        return out.values.toList()
+    }
+
+    fun isDedicatedApIface(name: String): Boolean = IFACE_RE.matches(name)
+}
+
 /**
  * Shizuku UserService running inside Shizuku's privileged shell process (UID 2000, com.android.shell).
- * - Fast (<2 ms) ON/OFF detection via WifiManager.getWifiApState() / isWifiApEnabled() + getTetheredIfaces().
+ * - Fast ON/OFF detection via WifiManager.getWifiApState() / isWifiApEnabled() + getTetheredIfaces().
  * - Silent screen-off ON/OFF via real Android TetheringManager.startTethering / stopTethering + WifiManager fallback.
- * - Exact bytes (/proc/net/dev) & connected clients (ip neigh) read directly for the real tethered interface.
+ * - Accurate hotspot interface discovery, real associated clients (no STALE home-Wi-Fi phantoms!), and /proc/net/dev bytes.
  */
 class HubTetherUserService : IHubTetherService.Stub {
     private val context: Context
@@ -61,18 +168,17 @@ class HubTetherUserService : IHubTetherService.Stub {
         val errors = mutableListOf<String>()
         var anyOk = false
 
-        // 1. TetheringManager.stopTethering(TETHERING_WIFI)
         runCatching {
             val tm = context.getSystemService("tethering") ?: error("tethering null")
-            val cls = Class.forName("android.net.TetheringManager")
-            cls.getMethod("stopTethering", Int::class.javaPrimitiveType).invoke(tm, TETHERING_WIFI)
+            Class.forName("android.net.TetheringManager")
+                .getMethod("stopTethering", Int::class.javaPrimitiveType)
+                .invoke(tm, TETHERING_WIFI)
             anyOk = true
         }.onFailure {
             val root = it.cause ?: it
             errors += "tm.stop: ${root.javaClass.simpleName}: ${root.message}"
         }
 
-        // 2. Wait briefly; if still ON, also invoke stopAllTethering() + WifiManager.stopSoftAp()
         if (anyOk) {
             for (k in 0 until 8) {
                 if (!isWifiApOn()) return okJson("Hotspot coupé (TetheringManager)")
@@ -100,23 +206,19 @@ class HubTetherUserService : IHubTetherService.Stub {
         return errJson(errors.joinToString(" | "))
     }
 
-    /** Fast in-process state detection via WifiManager & ConnectivityManager/TetheringManager (no fork overhead!). */
     private fun isWifiApOn(): Boolean {
-        // 1. WifiManager.getWifiApState() (12 = ENABLING, 13 = ENABLED)
         val state = runCatching {
             val wm = context.getSystemService(Context.WIFI_SERVICE) as WifiManager
             wm.javaClass.getMethod("getWifiApState").invoke(wm) as Int
         }.getOrDefault(-1)
         if (state == WIFI_AP_STATE_ENABLED || state == WIFI_AP_STATE_ENABLING) return true
 
-        // 2. WifiManager.isWifiApEnabled()
         val enabled = runCatching {
             val wm = context.getSystemService(Context.WIFI_SERVICE) as WifiManager
             wm.javaClass.getMethod("isWifiApEnabled").invoke(wm) as Boolean
         }.getOrDefault(false)
         if (enabled) return true
 
-        // 3. Tethered interfaces list
         if (tetheredIfaces().isNotEmpty()) return true
         return false
     }
@@ -146,59 +248,70 @@ class HubTetherUserService : IHubTetherService.Stub {
         val ifaces = tetheredIfaces()
         val apOn = isWifiApOn()
         var iface: String? = ifaces.firstOrNull { !it.startsWith("rndis") && !it.startsWith("bt-") } ?: ifaces.firstOrNull()
-        var on = apOn || iface != null
+        val on = apOn || iface != null
 
         var bytes = 0L
         val clients = JSONArray()
 
         if (on) {
-            val ifaceRe = Regex("^(ap|softap|swlan|sap|wlan[1-9]|ap_br_|tether).*")
+            // Query dumpsys wifi (SoftAp section) & dumpsys tethering in ONE quick shell call
+            val wifiDump = execSh("dumpsys wifi | grep -i -E 'mApInterfaceName|apInterfaceName|SoftAp|WifiClient|ConnectedClient|AssociatedStation' | head -60")
+            val tetherDump = execSh("dumpsys tethering | grep -i -E 'Tethered|TetheredClient|IpServer|hostname' | head -60")
 
-            // Read /proc/net/dev directly in-process (zero fork!)
-            val devText = runCatching { File("/proc/net/dev").readText() }.getOrElse { execSh("cat /proc/net/dev") }
             if (iface == null) {
-                // Find an UP AP interface from ip link only if getTetheredIfaces() didn't name one
+                iface = NetParsers.extractSoftApIface(wifiDump, tetherDump)
+            }
+            if (iface == null) {
                 val links = execSh("ip -o link show")
                 for (line in links.lineSequence()) {
                     val parts = line.split(':')
                     if (parts.size >= 3) {
                         val name = parts[1].trim().substringBefore('@')
-                        if (ifaceRe.matches(name) && ("state UP" in line || "LOWER_UP" in line)) {
+                        if (NetParsers.isDedicatedApIface(name) && ("state UP" in line || "LOWER_UP" in line)) {
                             iface = name
                             break
                         }
                     }
                 }
             }
-            if (iface == null) iface = "wlan0"
 
-            for (line in devText.lineSequence()) {
-                if (':' !in line) continue
-                val name = line.substringBefore(':').trim()
-                if (name == iface) {
-                    val f = line.substringAfter(':').trim().split(Regex("\\s+"))
-                    val rx = f.getOrNull(0)?.toLongOrNull() ?: 0L
-                    val tx = f.getOrNull(8)?.toLongOrNull() ?: 0L
-                    bytes = rx + tx
-                    break
+            // Read exact rx+tx bytes from /proc/net/dev ONLY if we know the real SoftAP interface
+            if (iface != null) {
+                val devText = runCatching { File("/proc/net/dev").readText() }.getOrElse { execSh("cat /proc/net/dev") }
+                for (line in devText.lineSequence()) {
+                    if (':' !in line) continue
+                    val name = line.substringBefore(':').trim()
+                    if (name == iface) {
+                        val f = line.substringAfter(':').trim().split(Regex("\\s+"))
+                        val rx = f.getOrNull(0)?.toLongOrNull() ?: 0L
+                        val tx = f.getOrNull(8)?.toLongOrNull() ?: 0L
+                        bytes = rx + tx
+                        break
+                    }
                 }
             }
 
-            // Single fast shell call for connected hotspot clients (`ip neigh show dev <iface>`)
-            val neigh = execSh(if (iface != null) "ip neigh show dev $iface" else "ip neigh show")
-            val seenMacs = HashSet<String>()
-            for (line in neigh.lineSequence()) {
-                val l = line.trim()
-                if ("lladdr" !in l || "FAILED" in l || "INCOMPLETE" in l) continue
-                val f = l.split(Regex("\\s+"))
-                val llIdx = f.indexOf("lladdr")
-                if (llIdx < 0 || llIdx + 1 >= f.size) continue
-                val ip = f[0]
-                if (':' in ip) continue // skip IPv6 link-local duplicates
-                val mac = f[llIdx + 1].lowercase()
-                if (seenMacs.add(mac)) {
-                    clients.put(JSONObject().put("mac", mac).put("ip", ip))
-                }
+            // Real connected hotspot clients: prefer Android's own dumpsys SoftAp/TetheredClient list!
+            val dumpClients = NetParsers.extractDumpClients(wifiDump, tetherDump)
+            val finalClients = if (dumpClients != null) {
+                dumpClients
+            } else if (iface != null) {
+                // Fallback: subnet-filtered REACHABLE-only ip neigh on the real AP interface (zero STALE phantoms!)
+                val selfAddrLine = execSh("ip -o -4 addr show dev $iface")
+                val selfIpv4 = Regex("inet\\s+(\\d+\\.\\d+\\.\\d+\\.\\d+/\\d+)").find(selfAddrLine)?.groupValues?.getOrNull(1)
+                val neigh = execSh("ip neigh show dev $iface")
+                NetParsers.parseActiveNeigh(neigh, selfIpv4, iface)
+            } else {
+                emptyList()
+            }
+
+            for (c in finalClients) {
+                clients.put(
+                    JSONObject()
+                        .put("mac", c.mac)
+                        .put("ip", c.ip)
+                        .put("name", c.name ?: ""),
+                )
             }
         }
 

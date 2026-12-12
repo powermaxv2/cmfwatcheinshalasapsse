@@ -68,6 +68,41 @@ object HubLink {
  * - State & stats: Shizuku UserService (dumpsys tethering + /proc/net/dev + ip neigh) when active, else
  *   WIFI_AP_STATE_CHANGED broadcast + NetworkInterface + TrafficStats (per-iface -> 4G/5G delta fallback).
  */
+
+/** Tracks session-only shared KB starting strictly at 0 when a hotspot session begins (never reports lifetime interface totals). */
+internal class SessionByteTracker {
+    private var baseIfaceName: String? = null
+    private var baseIfaceBytes = -1L
+    private var baseMobileBytes = -1L
+
+    fun reset() {
+        baseIfaceName = null
+        baseIfaceBytes = -1L
+        baseMobileBytes = -1L
+    }
+
+    fun update(on: Boolean, iface: String?, ifaceBytes: Long, mobileBytes: Long): Pair<Long, String> {
+        if (!on) {
+            reset()
+            return 0L to ""
+        }
+        if (iface != null && ifaceBytes > 0L) {
+            if (baseIfaceBytes < 0L || baseIfaceName != iface || ifaceBytes < baseIfaceBytes) {
+                baseIfaceName = iface
+                baseIfaceBytes = ifaceBytes
+            }
+            return ((ifaceBytes - baseIfaceBytes) / 1024L) to iface
+        }
+        if (mobileBytes > 0L) {
+            if (baseMobileBytes < 0L || mobileBytes < baseMobileBytes) {
+                baseMobileBytes = mobileBytes
+            }
+            return ((mobileBytes - baseMobileBytes) / 1024L) to "4G/5G"
+        }
+        return 0L to ""
+    }
+}
+
 object Hotspot {
     data class Snapshot(
         val on: Boolean = false,
@@ -82,7 +117,7 @@ object Hotspot {
         val lastInfo: String = "",
     )
 
-    class Client(val mac: String, val ip: String, val secs: Long)
+    class Client(val mac: String, val ip: String, val secs: Long, val host: String? = null)
 
     val snapshot = mutableStateOf(Snapshot())
 
@@ -91,8 +126,7 @@ object Hotspot {
     @Volatile private var lastToggleAt = 0L
     private var receiverRegistered = false
     private var startedAt = 0L
-    private var baseIfaceBytes = 0L
-    private var baseMobileBytes = 0L
+    private val bytes = SessionByteTracker()
     private var alert = 0
     private val seen = mutableMapOf<String, Long>()
     private fun prefs(c: Context) = c.getSharedPreferences("hub", 0)
@@ -107,14 +141,12 @@ object Hotspot {
                     apBroadcastOn = true
                     if (startedAt == 0L) {
                         startedAt = System.currentTimeMillis()
-                        baseIfaceBytes = localIfaceBytes(activeIfaceLocal(true))
-                        baseMobileBytes = mobileBytes()
+                        bytes.reset()
                     }
                 } else if (st == 11) {
                     apBroadcastOn = false
                     startedAt = 0L
-                    baseIfaceBytes = 0L
-                    baseMobileBytes = 0L
+                    bytes.reset()
                 }
             }
         }
@@ -260,8 +292,7 @@ object Hotspot {
                 lastToggleOn = want
                 lastToggleAt = System.currentTimeMillis()
                 startedAt = if (want) System.currentTimeMillis() else 0L
-                baseIfaceBytes = 0L
-                baseMobileBytes = if (want) mobileBytes() else 0L
+                bytes.reset()
                 snapshot.value = snapshot.value.copy(on = want, lastInfo = if (want) "Activé (Shizuku)" else "Coupé (Shizuku)")
                 delay(250)
                 refreshLocal(ctx)
@@ -275,8 +306,7 @@ object Hotspot {
             if (bRes.ok) {
                 delay(1000)
                 startedAt = if (want) System.currentTimeMillis() else 0L
-                baseIfaceBytes = 0L
-                baseMobileBytes = if (want) mobileBytes() else 0L
+                bytes.reset()
                 snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé (Binder)" else "Coupé (Binder)")
                 refreshLocal(ctx)
                 return@withContext
@@ -291,8 +321,7 @@ object Hotspot {
             if (wRes.ok) {
                 delay(1000)
                 startedAt = if (want) System.currentTimeMillis() else 0L
-                baseIfaceBytes = 0L
-                baseMobileBytes = if (want) mobileBytes() else 0L
+                bytes.reset()
                 snapshot.value = snapshot.value.copy(lastInfo = if (want) "Activé (Param. système)" else "Coupé (Param. système)")
                 refreshLocal(ctx)
                 return@withContext
@@ -310,15 +339,16 @@ object Hotspot {
         notifyNeedPermission(ctx, msg)
     }
 
-    private fun localClients(iface: String?): List<Pair<String, String>> {
+    private fun localClients(iface: String?): List<Triple<String, String, String?>> {
+        if (iface == null || !NetParsers.isDedicatedApIface(iface)) return emptyList()
         val raw = runCatching { java.io.File("/proc/net/arp").readText() }.getOrNull() ?: return emptyList()
-        val out = mutableListOf<Pair<String, String>>()
+        val out = mutableListOf<Triple<String, String, String?>>()
         for (line in raw.lineSequence()) {
             val l = line.trim()
             if (l.startsWith("192.") || l.startsWith("10.") || l.startsWith("172.")) {
                 val f = l.split(Regex("\\s+"))
-                if (f.size >= 6 && f[2] != "0x0" && (if (iface != null) f[5] == iface else IFACE_RE.matches(f[5]))) {
-                    out += f[3].lowercase() to f[0]
+                if (f.size >= 6 && f[2] == "0x2" && f[5] == iface) {
+                    out += Triple(f[3].lowercase(), f[0], null)
                 }
             }
         }
@@ -344,38 +374,21 @@ object Hotspot {
 
         if (on && startedAt == 0L) {
             startedAt = System.currentTimeMillis()
-            baseIfaceBytes = curIfBytes
-            baseMobileBytes = mobileBytes()
         }
         if (!on) {
             startedAt = 0L
-            baseIfaceBytes = 0L
-            baseMobileBytes = 0L
         }
 
         val dur = if (on) (System.currentTimeMillis() - startedAt) / 1000 else 0L
-        var kb = 0L
-        var src = ""
-        if (on) {
-            if (curIfBytes > 0L && curIfBytes >= baseIfaceBytes) {
-                kb = (curIfBytes - baseIfaceBytes) / 1024L
-                src = iface ?: "ap"
-            } else {
-                val curMob = mobileBytes()
-                if (curMob >= baseMobileBytes) {
-                    kb = (curMob - baseMobileBytes) / 1024L
-                    src = "4G/5G"
-                }
-            }
-        }
+        val (kb, src) = bytes.update(on, iface, curIfBytes, mobileBytes())
 
         val now = System.currentTimeMillis()
         val rawClients = if (on) (net?.clients ?: localClients(iface)) else emptyList()
         val macs = rawClients.map { it.first }.toSet()
         seen.keys.retainAll(macs)
-        val cl = rawClients.map { (mac, ip) ->
+        val cl = rawClients.map { (mac, ip, host) ->
             val t = seen.getOrPut(mac) { now }
-            Client(mac, ip, (now - t) / 1000)
+            Client(mac, ip, (now - t) / 1000, host)
         }
 
         val limKb = p.getLong("limit_mb", 0) * 1024
@@ -416,7 +429,7 @@ object Hotspot {
         kLock.withLock { s.send(Hub.frame(Hub.HS_STATE, body)) }
         HubLink.update(lastEvent = "HS -> on=${snap.on} ${snap.sharedKb / 1024}Mo ${snap.clients.size}cl")
         snap.clients.take(8).forEachIndexed { i, c ->
-            val name = (nicks.getString(c.mac, null) ?: "Appareil ${c.mac.takeLast(5)}").filter { it.code in 32..126 }.take(40)
+            val name = (nicks.getString(c.mac, null) ?: c.host ?: "Appareil ${c.mac.takeLast(5)}").filter { it.code in 32..126 }.take(40)
             kLock.withLock {
                 s.send(Hub.frame(Hub.HS_CLIENT, byteArrayOf(i.toByte(), snap.clients.size.toByte()), Hub.u32(c.secs), name.toByteArray()))
             }

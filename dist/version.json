@@ -1,7 +1,7 @@
 {
-  "versionCode": 7,
-  "versionName": "0.7.0",
+  "versionCode": 8,
+  "versionName": "0.8.0",
   "watchVersion": 7,
-  "notes": "v7 : détection hotspot fiable et instantanée (WifiManager.getWifiApState + getTetheredIfaces), arrêt fonctionnel (Couper hotspot), pré-chauffage Shizuku UserService, retour visuel immédiat Lancement.../Arret... sur la montre.",
+  "notes": "v0.8.0 : correction du compteur Mo/Go (repart bien de 0 Mo par session au lieu du total depuis le démarrage) et suppression des appareils fantômes (filtrage SoftAp + sous-réseau + vrais noms d'appareils DHCP). Pas besoin de reflasheer la montre si déjà en v7.",
   "apkUrl": "https://raw.githubusercontent.com/powermaxv2/cmfwatcheinshalasapsse/main/dist/cmf-hub.apk"
 }
