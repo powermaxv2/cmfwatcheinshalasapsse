@@ -1,7 +1,7 @@
 {
-  "versionCode": 9,
-  "versionName": "0.9.0",
-  "watchVersion": 8,
-  "notes": "v0.9.0 (montre v8) : 1) Télécommande Téléphone (batterie/temp/alerte charge, lampe torche, son/vibreur/silence, DND, faire sonner fort, verrouillage écran Shizuku) ; 2) QR Code Wi-Fi du hotspot affichable au poignet ; 3) Diffusion du son du téléphone (Spotify, YouTube...) vers le haut-parleur de la montre.",
+  "versionCode": 10,
+  "versionName": "0.10.0",
+  "watchVersion": 9,
+  "notes": "v0.10.0 (montre v9) : Refonte complète de l'interface montre (style Nothing / CMF OS noir AMOLED, grilles 2×2 sans scroll pour l'Accueil et Téléphone, boutons plus lisibles et aérés pour Hotspot + QR, Musique avec arc de volume fin et Dictaphone).",
   "apkUrl": "https://raw.githubusercontent.com/powermaxv2/cmfwatcheinshalasapsse/main/dist/cmf-hub.apk"
 }

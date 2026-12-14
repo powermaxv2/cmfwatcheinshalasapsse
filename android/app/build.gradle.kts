@@ -16,8 +16,8 @@ android {
         minSdk = 31
         targetSdk = 36
         // CI passes -PversionCode/-PversionName (.github/workflows/android-release.yml): every release counts up
-        versionCode = (findProperty("versionCode") as String?)?.toInt() ?: 9
-        versionName = findProperty("versionName") as String? ?: "0.9.0"
+        versionCode = (findProperty("versionCode") as String?)?.toInt() ?: 10
+        versionName = findProperty("versionName") as String? ?: "0.10.0"
     }
 
     // The release key, outside the repo: android/keystore.properties (file, storePassword, keyAlias, keyPassword).
