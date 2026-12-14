@@ -5,10 +5,19 @@ import java.util.zip.CRC32
 /** Wire format of CMF Hub (see docs/protocol.md): `CH` + cmd + little-endian body. Mirrors watch/crates/cmf-hub/src/logic.rs. */
 object Hub {
     const val HELLO = 0x01; const val LIST_REQ = 0x10; const val PLAY = 0x11; const val CTRL = 0x12; const val CREDIT = 0x14
-    const val REC_META = 0x20; const val REC_CHUNK = 0x21; const val REC_END = 0x22; const val HS_REQ = 0x30; const val HS_TOGGLE = 0x31
+    const val REC_META = 0x20; const val REC_CHUNK = 0x21; const val REC_END = 0x22
+    const val HS_REQ = 0x30; const val HS_TOGGLE = 0x31; const val HS_QR_REQ = 0x32
+    const val PHONE_REQ = 0x40; const val PHONE_ACT = 0x41
     const val ITEM = 0x18; const val OPEN = 0x19; const val ADPCM = 0x1A; const val CLOSE = 0x1B; const val STATE = 0x1C
-    const val REC_ACK = 0x28; const val HS_STATE = 0x38; const val HS_CLIENT = 0x39
+    const val REC_ACK = 0x28; const val HS_STATE = 0x38; const val HS_CLIENT = 0x39; const val HS_QR_CHUNK = 0x3A
+    const val PHONE_STATE = 0x48
     const val PACKAGE = "cmf-hub"
+
+    const val ACT_TORCH = 0
+    const val ACT_RINGER = 1
+    const val ACT_DND = 2
+    const val ACT_RING_LOUD = 3
+    const val ACT_LOCK = 4
 
     fun isHub(m: ByteArray) = m.size >= 3 && m[0] == 'C'.code.toByte() && m[1] == 'H'.code.toByte()
 
@@ -20,6 +29,7 @@ object Hub {
     }
 
     fun u16(v: Int) = byteArrayOf(v.toByte(), (v shr 8).toByte())
+    fun i16(v: Int) = u16(v and 0xFFFF)
     fun u32(v: Long) = byteArrayOf(v.toByte(), (v shr 8).toByte(), (v shr 16).toByte(), (v shr 24).toByte())
     fun rd16(b: ByteArray, o: Int) = (b[o].toInt() and 255) or ((b[o + 1].toInt() and 255) shl 8)
     fun rd32(b: ByteArray, o: Int) = rd16(b, o).toLong() or (rd16(b, o + 2).toLong() shl 16)

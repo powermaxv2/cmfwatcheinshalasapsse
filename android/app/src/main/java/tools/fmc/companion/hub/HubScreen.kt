@@ -1,7 +1,12 @@
 package tools.fmc.companion.hub
 
 import android.Manifest
+import android.app.Activity
+import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.media.AudioManager
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -17,16 +22,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import tools.fmc.companion.AppModel
+import tools.fmc.companion.BuildConfig
 import tools.fmc.companion.RpcService
 import tools.fmc.companion.kInstall
 import tools.fmc.companion.wire.InstallError
 
-/** CMF Hub's page: live BLE link status, watch installer, and silent screen-off hotspot controls. */
+/** CMF Hub's page: self-updater, live BLE link status, watch installer, Phone Remote (#1), Hotspot + QR (#2), Audio Capture (#3). */
 @Composable
 fun HubScreen(model: AppModel, back: () -> Unit) {
     val ctx = LocalContext.current
@@ -38,18 +45,48 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
     var cutoff by remember { mutableStateOf(prefs.getBoolean("cutoff", false)) }
     var limMb by remember { mutableStateOf(prefs.getLong("limit_mb", 0).toString()) }
     var limMin by remember { mutableStateOf(prefs.getLong("limit_min", 0).toString()) }
+    var manualSsid by remember { mutableStateOf(prefs.getString("hs_ssid", "") ?: "") }
+    var manualPass by remember { mutableStateOf(prefs.getString("hs_pass", "") ?: "") }
+    var autoSsid by remember { mutableStateOf(prefs.getString("hs_auto_ssid", "") ?: "") }
+
     val audioPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     val notifPerm = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         model.switchServices(true)
     }
+    val captureLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { res ->
+        val data = res.data
+        if (res.resultCode == Activity.RESULT_OK && data != null) {
+            HubCaptureService.start(ctx, res.resultCode, data)
+        } else {
+            HubCaptureService.status.value = "Capture audio annulée"
+        }
+    }
+    val micForCapture = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            val mpm = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            captureLauncher.launch(mpm.createScreenCaptureIntent())
+        } else {
+            HubCaptureService.status.value = "Permission micro requise par Android pour capturer le son système"
+        }
+    }
 
     val link by HubLink.state
     val snap by Hotspot.snapshot
+    val phone by PhoneRemote.snapshot
+    val capActive by HubCaptureService.active
+    val capStatus by HubCaptureService.status
 
     LaunchedEffect(Unit) {
         if (!model.services) model.switchServices(true) else RpcService.start(ctx)
+        PhoneRemote.register(ctx)
+        withContext(Dispatchers.IO) {
+            Hotspot.resolveWifiCreds(ctx)?.let { autoSsid = it.ssid }
+        }
         while (true) {
-            withContext(Dispatchers.IO) { Hotspot.refreshLocal(ctx) }
+            withContext(Dispatchers.IO) {
+                Hotspot.refreshLocal(ctx)
+                PhoneRemote.refresh(ctx)
+            }
             delay(2000)
         }
     }
@@ -66,13 +103,10 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
             }
         }
 
-        // ---- Self-Update Card (checks GitHub dist/version.json & installs APK in-app) ----
+        // ---- Self-Update Card ----
         Card(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "Mise à jour · v${tools.fmc.companion.BuildConfig.VERSION_NAME} (build ${tools.fmc.companion.BuildConfig.VERSION_CODE})",
-                    fontWeight = FontWeight.Bold,
-                )
+                Text("Mise à jour · v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})", fontWeight = FontWeight.Bold)
                 HubUpdater.status?.let { Text(it, fontSize = 13.sp) }
                 HubUpdater.remote?.takeIf { it.notes.isNotEmpty() && HubUpdater.hasUpdate }?.let {
                     Text(it.notes, fontSize = 13.sp, color = Color(0xFF1565C0))
@@ -108,10 +142,6 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
                 )
                 Text("Messages reçus de la montre : ${link.rxCount}" + if (link.lastEvent.isNotEmpty()) " (${link.lastEvent})" else "")
                 if (!link.bleConnected) {
-                    Text(
-                        "Sans cette liaison active, la montre ne peut ni lire les stats, ni lancer le hotspot, ni lister la musique.",
-                        fontSize = 13.sp,
-                    )
                     OutlinedButton({ notifPerm.launch(Manifest.permission.POST_NOTIFICATIONS); RpcService.start(ctx) }) {
                         Text("Activer / Reconnecter la liaison")
                     }
@@ -126,7 +156,7 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
                 try {
                     val pkg = ctx.assets.open("cmf-hub.wp2app").readBytes()
                     kInstall(ctx, model, pkg) { progress = it }
-                    msg = "CMF Hub v7 installé sur la montre ! Liaison réactivée."
+                    msg = "CMF Hub v8 installé sur la montre ! Liaison réactivée."
                     model.switchServices(true)
                     model.check()
                 } catch (e: kotlinx.coroutines.CancellationException) {
@@ -142,7 +172,7 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
                 }
             }
         }, Modifier.fillMaxWidth().height(60.dp), enabled = progress == null && model.loader != null) {
-            Text("Envoyer à la montre (v7)", fontSize = 19.sp, fontWeight = FontWeight.Bold)
+            Text("Envoyer à la montre (v8)", fontSize = 19.sp, fontWeight = FontWeight.Bold)
         }
         progress?.let { LinearProgressIndicator({ it.toFloat() }, Modifier.fillMaxWidth()) }
         if (model.loader == null) Text("Connectez d'abord la montre dans l'onglet Montre (loader FMC requis).")
@@ -150,8 +180,41 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
 
         HorizontalDivider()
 
-        // ---- Hotspot Section (Silent, screen-off!) ----
-        Text("Point d'accès (fonctionne écran éteint)", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        // ---- #1 Phone Remote Section (PRIORITY) ----
+        Text("Télécommande Téléphone", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        val ringerTxt = when (phone.ringerMode) {
+            AudioManager.RINGER_MODE_SILENT -> "Silence"
+            AudioManager.RINGER_MODE_VIBRATE -> "Vibreur"
+            else -> "Sonnerie"
+        }
+        Text(
+            "Batterie : ${phone.level}%${if (phone.charging) " ⚡" else ""} (${phone.tempDeciC / 10.0}°C) · Torche ${if (phone.torchOn) "ON" else "OFF"} · $ringerTxt${if (phone.dndOn) " · DND" else ""}",
+            fontWeight = FontWeight.Medium,
+        )
+        Text("Alerte vibration/notif à la charge :", fontSize = 13.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf(0 to "Off", 80 to "80%", 85 to "85%", 90 to "90%", 100 to "100%").forEach { (pct, label) ->
+                FilterChip(
+                    selected = phone.alertPct == pct,
+                    onClick = { PhoneRemote.setAlertPct(ctx, pct) },
+                    label = { Text(label) },
+                )
+            }
+        }
+        if (phone.lastInfo.isNotEmpty()) Text("Dernière action : ${phone.lastInfo}", fontSize = 13.sp)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton({
+                runCatching { ctx.startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
+            }) { Text(if (phone.dndAccess) "Accès DND ✓" else "Autoriser DND") }
+            OutlinedButton({
+                scope.launch { PhoneRemote.perform(ctx, Hub.ACT_RING_LOUD) }
+            }) { Text(if (phone.ringing) "Arrêter sonnerie" else "Tester sonnerie") }
+        }
+
+        HorizontalDivider()
+
+        // ---- #2 Hotspot + Wi-Fi QR Code Section ----
+        Text("Point d'accès & QR Code Wi-Fi", fontWeight = FontWeight.Bold, fontSize = 18.sp)
         Text(
             "État actuel : " + if (snap.on) {
                 "ACTIF (${snap.iface ?: "wifi"}) · ${snap.durSec}s · ${snap.sharedKb / 1024} Mo (${snap.counterSrc}) · ${snap.clients.size} appareil(s)"
@@ -162,13 +225,12 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
         )
         Text(
             when {
-                snap.shizuku -> "✓ Shizuku Binder actif : ON/OFF silencieux même téléphone en veille (utilise votre SSID/mot de passe système)."
+                snap.shizuku -> "✓ Shizuku actif : ON/OFF silencieux écran éteint + verrouillage + lecture auto du QR Wi-Fi."
                 snap.writeSettings -> "✓ Paramètres système autorisés (ajoutez Shizuku si Android 13+ refuse le code 14)."
-                else -> "Aucune Accessibilité requise ! Autorisez « Modifier les paramètres système » + Shizuku pour lancer/couper même écran éteint :"
+                else -> "Autorisez « Modifier les paramètres système » + Shizuku pour le contrôle silencieux en veille :"
             },
         )
         if (snap.lastInfo.isNotEmpty()) Text("Résultat : ${snap.lastInfo}", fontSize = 13.sp)
-
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Button({
                 runCatching {
@@ -190,6 +252,24 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
             }
         }) { Text("Tester ON/OFF (silencieux)") }
 
+        Text(
+            if (autoSsid.isNotEmpty()) "QR Code Wi-Fi détecté auto : $autoSsid (champs ci-dessous en secours)"
+            else "QR Code Wi-Fi (si la lecture auto Shizuku est bloquée par le téléphone) :",
+            fontSize = 13.sp,
+        )
+        OutlinedTextField(
+            manualSsid,
+            { manualSsid = it; prefs.edit().putString("hs_ssid", it).apply() },
+            label = { Text("Nom du Wi-Fi Hotspot (SSID)") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+        OutlinedTextField(
+            manualPass,
+            { manualPass = it; prefs.edit().putString("hs_pass", it).apply() },
+            label = { Text("Mot de passe Hotspot") },
+            modifier = Modifier.fillMaxWidth(),
+        )
+
         OutlinedTextField(
             limMb,
             { limMb = it.filter(Char::isDigit); prefs.edit().putLong("limit_mb", limMb.toLongOrNull() ?: 0).apply() },
@@ -210,9 +290,23 @@ fun HubScreen(model: AppModel, back: () -> Unit) {
 
         HorizontalDivider()
 
-        // ---- Music Section ----
-        Text("Musique (haut-parleur montre)", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-        OutlinedButton({ audioPerm.launch(Manifest.permission.READ_MEDIA_AUDIO) }) { Text("Autoriser l'accès à la musique") }
+        // ---- #3 Music & Live Phone Audio Capture Section ----
+        Text("Musique & Son du téléphone", fontWeight = FontWeight.Bold, fontSize = 18.sp)
+        Text("Diffusez Spotify, YouTube ou les fichiers locaux directement sur le haut-parleur de la montre.", fontSize = 13.sp)
+        if (capStatus.isNotEmpty()) Text(capStatus, fontSize = 13.sp, color = Color(0xFF1565C0))
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button({
+                if (capActive) {
+                    HubCaptureService.stop(ctx)
+                } else if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                    val mpm = ctx.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                    captureLauncher.launch(mpm.createScreenCaptureIntent())
+                } else {
+                    micForCapture.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }) { Text(if (capActive) "Arrêter la diffusion" else "Diffuser le son du tel") }
+            OutlinedButton({ audioPerm.launch(Manifest.permission.READ_MEDIA_AUDIO) }) { Text("Fichiers locaux") }
+        }
 
         HorizontalDivider()
 

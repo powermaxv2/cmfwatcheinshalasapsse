@@ -435,4 +435,50 @@ object Hotspot {
             }
         }
     }
+
+    /** Reads hotspot SSID/password via Shizuku SoftApConfiguration first, falling back to manual prefs. */
+    suspend fun resolveWifiCreds(ctx: Context): TetherUserClient.SoftApCreds? = withContext(Dispatchers.IO) {
+        val p = prefs(ctx)
+        val auto = if (shizukuReady()) TetherUserClient.readSoftApConfig() else null
+        if (auto != null && auto.ssid.isNotBlank()) {
+            // Cache detected SSID so HubScreen shows it even if Shizuku disconnects
+            p.edit().putString("hs_auto_ssid", auto.ssid).apply()
+            return@withContext auto
+        }
+        val ssid = p.getString("hs_ssid", "")?.trim().orEmpty()
+        val pass = p.getString("hs_pass", "").orEmpty()
+        if (ssid.isBlank()) null else TetherUserClient.SoftApCreds(ssid, pass, if (pass.isEmpty()) "nopass" else "WPA")
+    }
+
+    /** Encodes the hotspot Wi-Fi QR and sends it in compact BLE chunks (HS_QR_CHUNK) to the watch. */
+    suspend fun sendQr(ctx: Context, s: KSession) {
+        val creds = resolveWifiCreds(ctx)
+        if (creds == null) {
+            kLock.withLock { s.send(Hub.frame(Hub.HS_QR_CHUNK, byteArrayOf(0, 0, 0))) }
+            return
+        }
+        val payload = QrEncoder.wifiPayload(creds.ssid, creds.pass, creds.sec)
+        val matrix = QrEncoder.encode(payload)
+        if (matrix == null) {
+            kLock.withLock { s.send(Hub.frame(Hub.HS_QR_CHUNK, byteArrayOf(0, 0, 0))) }
+            return
+        }
+        val bits = matrix.packBits()
+        val maxData = 110
+        val total = (bits.size + maxData - 1) / maxData
+        for (seq in 0 until total) {
+            val start = seq * maxData
+            val end = minOf(start + maxData, bits.size)
+            val chunk = bits.copyOfRange(start, end)
+            kLock.withLock {
+                s.send(Hub.frame(Hub.HS_QR_CHUNK, byteArrayOf(matrix.size.toByte(), seq.toByte(), total.toByte()), chunk))
+            }
+        }
+        val asciiSsid = java.text.Normalizer.normalize(creds.ssid, java.text.Normalizer.Form.NFD)
+            .replace(Regex("\\p{M}+"), "").map { if (it.code in 32..126) it else '?' }.joinToString("").take(32)
+        kLock.withLock {
+            s.send(Hub.frame(Hub.HS_QR_CHUNK, byteArrayOf(matrix.size.toByte(), 0xFF.toByte(), total.toByte()), asciiSsid.toByteArray()))
+        }
+        HubLink.update(lastEvent = "QR ${matrix.size}x${matrix.size} (${asciiSsid})")
+    }
 }

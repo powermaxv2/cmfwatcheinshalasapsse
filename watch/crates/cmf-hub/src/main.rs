@@ -15,22 +15,14 @@ mod device {
     use crate::logic::*;
     use cmf_wp2_app::adpcm;
     use cmf_wp2_app::mic::Voice;
-    use crate::ui::{Action, Screen, Ui, View};
-    use cmf_wp2_app::{Api, BUTTON, CROWN, LV, PAUSE, RESUME, TOUCH_DOWN};
+    use crate::ui::{Action, Screen, Ui, View, QR_SIDE};
+    use cmf_wp2_app::{Api, BUTTON, CROWN, LV, PAUSE, RESUME};
 
     cmf_wp2_app::entry!(main);
     cmf_wp2_app::app_icon!();
     cmf_wp2_app::app_features!(cmf_wp2_app::WIDGET);
 
-    const fn rgb(r: u32, g: u32, b: u32) -> u16 {
-        ((r >> 3) << 11 | (g >> 2) << 5 | b >> 3) as u16
-    }
-    const BG: u16 = 0x0000;
-    const FG: u16 = 0xFFFF;
-    const DIM: u16 = 0x8410;
-    const RED: u16 = rgb(255, 45, 45);
-    const PANEL: u16 = 0x2124;
-    const GREEN: u16 = rgb(60, 220, 110);
+
 
     const RING: usize = 48;
     const PRIME_FIRST: usize = 24;
@@ -51,6 +43,8 @@ mod device {
     static mut WRITE: [u8; WBUF] = [0; WBUF];
     static mut CHUNKBUF: [u8; CHUNK] = [0; CHUNK];
     static mut BLOB: [u8; INDEX_LEN] = [0; INDEX_LEN];
+    static mut QR_BITS: [u8; 160] = [0; 160];
+    static mut QR_PX: [u16; QR_SIDE * QR_SIDE] = [0xFFFF; QR_SIDE * QR_SIDE];
 
     macro_rules! st {
         ($n:ident) => {
@@ -135,6 +129,27 @@ mod device {
         client_n: usize,
         scroll: usize,
         vib_off: Option<u32>,
+        // phone remote (#1)
+        ph_known: bool,
+        ph_batt: u8,
+        ph_charging: bool,
+        ph_temp_dc: i16,
+        ph_torch: bool,
+        ph_ringer: u8,
+        ph_dnd: bool,
+        ph_ringing: bool,
+        ph_alert_pct: u8,
+        ph_alert_fired: bool,
+        ph_flags: u8,
+        ph_last_req: u32,
+        // hotspot QR (#2)
+        qr_state: u8,
+        qr_size: u8,
+        qr_total: u8,
+        qr_got_mask: u8,
+        qr_rev: u16,
+        qr_ssid: [u8; 32],
+        qr_ssid_len: u8,
     }
 
     static mut APP: Option<App> = None;
@@ -208,6 +223,25 @@ mod device {
             client_n: 0,
             scroll: 0,
             vib_off: None,
+            ph_known: false,
+            ph_batt: 0,
+            ph_charging: false,
+            ph_temp_dc: 0,
+            ph_torch: false,
+            ph_ringer: 2,
+            ph_dnd: false,
+            ph_ringing: false,
+            ph_alert_pct: 0,
+            ph_alert_fired: false,
+            ph_flags: 0,
+            ph_last_req: 0,
+            qr_state: 0,
+            qr_size: 0,
+            qr_total: 0,
+            qr_got_mask: 0,
+            qr_rev: 0,
+            qr_ssid: [0; 32],
+            qr_ssid_len: 0,
         }
     }
 
@@ -323,6 +357,82 @@ mod device {
                         c.len = put(&mut c.name, &b[6..]);
                         self.client_n = self.client_n.max(b[0] as usize + 1);
                         self.dirty = true;
+                    }
+                }
+                PHONE_STATE => {
+                    if b.len() >= 11 {
+                        let batt = b[0];
+                        let charging = b[1] != 0;
+                        let temp_dc = i16le(b, 2).unwrap_or(0);
+                        let torch = b[4] != 0;
+                        let ringer = b[5];
+                        let dnd = b[6] != 0;
+                        let ringing = b[7] != 0;
+                        let alert_pct = b[8];
+                        let alert_fired = b[9] != 0;
+                        let flags = b[10];
+                        let changed = !self.ph_known
+                            || batt != self.ph_batt
+                            || charging != self.ph_charging
+                            || temp_dc != self.ph_temp_dc
+                            || torch != self.ph_torch
+                            || ringer != self.ph_ringer
+                            || dnd != self.ph_dnd
+                            || ringing != self.ph_ringing
+                            || alert_pct != self.ph_alert_pct
+                            || flags != self.ph_flags;
+                        if alert_fired && !self.ph_alert_fired {
+                            self.api.vibrate(500, HZ);
+                            self.vib_off = Some(self.api.now().wrapping_add(350));
+                        }
+                        self.ph_known = true;
+                        self.ph_batt = batt;
+                        self.ph_charging = charging;
+                        self.ph_temp_dc = temp_dc;
+                        self.ph_torch = torch;
+                        self.ph_ringer = ringer;
+                        self.ph_dnd = dnd;
+                        self.ph_ringing = ringing;
+                        self.ph_alert_pct = alert_pct;
+                        self.ph_alert_fired = alert_fired;
+                        self.ph_flags = flags;
+                        if changed {
+                            self.dirty = true;
+                        }
+                    }
+                }
+                HS_QR_CHUNK => {
+                    if b.len() >= 3 {
+                        let sz = b[0];
+                        let seq = b[1];
+                        let total = b[2];
+                        let payload = &b[3..];
+                        if sz == 0 {
+                            self.qr_state = 2;
+                            self.dirty = true;
+                        } else if seq == 0xFF {
+                            self.qr_ssid_len = put(&mut self.qr_ssid, payload);
+                            self.dirty = true;
+                        } else if (seq as usize) < 2 && total > 0 && total <= 2 {
+                            if seq == 0 {
+                                st!(QR_BITS).fill(0);
+                                self.qr_got_mask = 0;
+                            }
+                            let off = (seq as usize) * 110;
+                            let bits = st!(QR_BITS);
+                            let n = payload.len().min(bits.len().saturating_sub(off));
+                            bits[off..off + n].copy_from_slice(&payload[..n]);
+                            self.qr_size = sz;
+                            self.qr_total = total;
+                            self.qr_got_mask |= 1u8 << seq;
+                            let want = (1u8 << total) - 1;
+                            if (self.qr_got_mask & want) == want {
+                                render_qr_rgb565(bits, sz as usize, st!(QR_PX), QR_SIDE);
+                                self.qr_state = 1;
+                                self.qr_rev = self.qr_rev.wrapping_add(1).max(1);
+                                self.dirty = true;
+                            }
+                        }
                     }
                 }
                 _ => {}
@@ -644,67 +754,6 @@ mod device {
             }
         }
 
-        // ---------- input ----------
-        fn touch(&mut self, x: i16, y: i16) {
-            if y < 100 {
-                let t = if x < 190 { 0 } else if x < 276 { 1 } else { 2 };
-                if t != self.tab {
-                    self.tab = t;
-                    self.scroll = 0;
-                    if t == 0 && self.list_n == 0 {
-                        self.send(LIST_REQ, &self.list_off.to_le_bytes());
-                    }
-                    if t == 2 {
-                        self.send(HS_REQ, &[0]);
-                        self.hs_last_req = self.api.now();
-                    }
-                    self.dirty = true;
-                }
-                return;
-            }
-            match self.tab {
-                0 => self.touch_music(x, y),
-                1 => self.touch_rec(x, y),
-                _ => {
-                    if inside(x, y, 133, 140, 200, 60) {
-                        self.send(HS_TOGGLE, &[2]);
-                    }
-                }
-            }
-        }
-
-        fn touch_music(&mut self, x: i16, y: i16) {
-            if self.state == 0 {
-                for i in 0..(self.list_n as usize).min(4) {
-                    if inside(x, y, 70, 134 + 46 * i as i16, 326, 40) {
-                        let idx = self.list_off + i as u16;
-                        self.send(PLAY, &idx.to_le_bytes());
-                        return;
-                    }
-                }
-                if y >= 330 && y < 372 {
-                    if x < 166 && self.list_off >= 4 {
-                        self.page(self.list_off - 4);
-                    } else if x > 300 && self.list_off + 4 < self.list_total {
-                        self.page(self.list_off + 4);
-                    } else if (173..293).contains(&x) {
-                        self.send(CTRL, &[CTRL_CAPTURE]);
-                    }
-                }
-            } else {
-                if inside(x, y, 90, 210, 80, 70) {
-                    self.send(CTRL, &[CTRL_PREV]);
-                } else if inside(x, y, 193, 210, 80, 70) {
-                    self.send(CTRL, &[CTRL_PAUSE]);
-                } else if inside(x, y, 296, 210, 80, 70) {
-                    self.send(CTRL, &[CTRL_NEXT]);
-                } else if inside(x, y, 173, 360, 120, 36) {
-                    self.send(CTRL, &[CTRL_STOP]);
-                    self.stop_music();
-                }
-            }
-        }
-
         fn page(&mut self, off: u16) {
             self.list_off = off;
             self.list_n = 0;
@@ -712,24 +761,14 @@ mod device {
             self.dirty = true;
         }
 
-        fn touch_rec(&mut self, x: i16, y: i16) {
-            if inside(x, y, 183, 150, 100, 100) {
-                if self.recording {
-                    self.finish_recording();
-                } else {
-                    self.start_recording();
-                }
-            } else if !self.recording && self.index.n > 0 && inside(x, y, 153, 330, 160, 40) {
-                self.tx_id = 0;
-                self.start_tx();
-                self.dirty = true;
-            }
-        }
-
         fn go(&mut self, scr: Screen) {
             self.screen = scr;
             self.crown_acc = 0;
             match scr {
+                Screen::Phone => {
+                    self.send(PHONE_REQ, &[]);
+                    self.ph_last_req = self.api.now();
+                }
                 Screen::MusicList => {
                     self.tab = 0;
                     if self.state != 0 {
@@ -745,32 +784,34 @@ mod device {
                     self.send(HS_REQ, &[0]);
                     self.hs_last_req = self.api.now();
                 }
+                Screen::HotspotQr => {
+                    self.tab = 2;
+                    self.qr_state = 0;
+                    self.qr_got_mask = 0;
+                    self.send(HS_QR_REQ, &[]);
+                }
                 Screen::Home => {
+                    self.send(PHONE_REQ, &[]);
                     self.send(HS_REQ, &[0]);
-                    self.hs_last_req = self.api.now();
+                    let now = self.api.now();
+                    self.ph_last_req = now;
+                    self.hs_last_req = now;
                 }
             }
             self.dirty = true;
         }
 
         fn crown(&mut self, d: i16) {
-            // In LVGL mode, stock::page + b.knob(page) handles smooth native scrolling on Home, MusicList, Hotspot.
-            // We ONLY intercept crown for MusicPlay volume, with a 3-detent accumulator so it is never jumpy.
-            if st!(UI).is_some() {
-                if self.screen == Screen::MusicPlay && d != 0 {
-                    self.crown_acc = self.crown_acc.saturating_add(d);
-                    let steps = self.crown_acc / 3;
-                    if steps != 0 {
-                        self.crown_acc -= steps * 3;
-                        self.volume = (i16::from(self.volume) + steps * 5).clamp(0, 100) as u8;
-                        self.dirty = true;
-                    }
+            // Native stock::page + b.knob(page) handles smooth scrolling on Home, Phone, MusicList, Hotspot.
+            // We ONLY intercept crown for MusicPlay volume (3 detents = ±5%).
+            if self.screen == Screen::MusicPlay && d != 0 {
+                self.crown_acc = self.crown_acc.saturating_add(d);
+                let steps = self.crown_acc / 3;
+                if steps != 0 {
+                    self.crown_acc -= steps * 3;
+                    self.volume = (i16::from(self.volume) + steps * 5).clamp(0, 100) as u8;
+                    self.dirty = true;
                 }
-                return;
-            }
-            if self.tab == 0 && self.state != 0 {
-                self.volume = (i16::from(self.volume) + d * 4).clamp(0, 100) as u8;
-                self.dirty = true;
             }
         }
 
@@ -778,14 +819,15 @@ mod device {
             match a {
                 Action::Open(scr) => self.go(scr),
                 Action::Back => {
-                    if self.screen == Screen::MusicPlay {
-                        self.go(Screen::Home);
+                    if self.screen == Screen::HotspotQr {
+                        self.go(Screen::Hotspot);
                     } else {
                         self.go(Screen::Home);
                     }
                 }
                 Action::RetryLink => {
                     self.send(HELLO, &[1]);
+                    self.send(PHONE_REQ, &[]);
                     self.send(HS_REQ, &[0]);
                     self.send(LIST_REQ, &self.list_off.to_le_bytes());
                     self.last_hello = self.api.now();
@@ -793,6 +835,11 @@ mod device {
                 Action::PlayRow(i) if i < self.list_n as usize => {
                     let idx = self.list_off + i as u16;
                     self.send(PLAY, &idx.to_le_bytes());
+                }
+                Action::StartCapture => {
+                    self.send(CTRL, &[CTRL_CAPTURE]);
+                    self.status = "Voir notif sur tel";
+                    self.dirty = true;
                 }
                 Action::PrevPage if self.list_off >= 8 => self.page(self.list_off - 8),
                 Action::NextPage if self.list_off + 8 < self.list_total => self.page(self.list_off + 8),
@@ -826,6 +873,11 @@ mod device {
                     }
                     self.hs_last_req = self.api.now();
                 }
+                Action::OpenQr => self.go(Screen::HotspotQr),
+                Action::PhoneAct(act) => {
+                    self.send(PHONE_ACT, &[act, 0]);
+                    self.ph_last_req = self.api.now();
+                }
                 _ => {}
             }
         }
@@ -844,6 +896,7 @@ mod device {
                     str_of(&self.titles[7], self.title_len[7]),
                 ];
                 let playing = str_of(&self.playing_title, self.playing_len);
+                let qr_ssid = str_of(&self.qr_ssid, self.qr_ssid_len);
                 let mut cli_pairs = [("", 0u32); 8];
                 let n_cli = self.client_n.min(8);
                 for j in 0..n_cli {
@@ -860,10 +913,24 @@ mod device {
                 } else {
                     0
                 };
+                // SAFETY: QR_PX lives for the entire app lifetime
+                let qr_px: &'static [u16] = unsafe {
+                    core::slice::from_raw_parts((&raw const QR_PX).cast::<u16>(), QR_SIDE * QR_SIDE)
+                };
                 let view = View {
                     screen: self.screen,
                     phone_heard: self.phone_heard,
                     status: self.status,
+                    ph_known: self.ph_known,
+                    ph_batt: self.ph_batt,
+                    ph_charging: self.ph_charging,
+                    ph_temp_dc: self.ph_temp_dc,
+                    ph_torch: self.ph_torch,
+                    ph_ringer: self.ph_ringer,
+                    ph_dnd: self.ph_dnd,
+                    ph_ringing: self.ph_ringing,
+                    ph_alert_pct: self.ph_alert_pct,
+                    ph_flags: self.ph_flags,
                     titles: &titles,
                     list_n: self.list_n.min(8),
                     list_off: self.list_off,
@@ -888,184 +955,20 @@ mod device {
                     hs_alert: self.hs_alert,
                     clients: &cli_pairs,
                     client_n: n_cli,
+                    qr_state: self.qr_state,
+                    qr_rev: self.qr_rev,
+                    qr_ssid,
+                    qr_px,
                 };
                 ui.sync(&view);
                 self.dirty = false;
                 self.last_draw = self.api.now();
-                return;
             }
-            let api = self.api;
-            api.rect(0, 0, 466, 466, BG);
-            let tabs = [("Music", 150), ("Micro", 233), ("Spot", 316)];
-            for (i, (name, cx)) in tabs.iter().enumerate() {
-                let on = i as u8 == self.tab;
-                api.text(*cx - 8 * name.len() as i16, 58, name, if on { FG } else { DIM });
-                if on {
-                    api.rect(*cx - 36, 84, 72, 3, RED);
-                }
-            }
-            match self.tab {
-                0 => self.draw_music(),
-                1 => self.draw_rec(),
-                _ => self.draw_hotspot(),
-            }
-            if !self.status.is_empty() {
-                center(api, 410, self.status, RED);
-            }
-            api.show();
-            self.dirty = false;
-            self.last_draw = api.now();
-        }
-
-        fn draw_music(&self) {
-            let api = self.api;
-            center(api, 104, "Musique", DIM);
-            if self.state == 0 {
-                if self.list_n == 0 {
-                    center(api, 190, "Aucune liste", FG);
-                    center(api, 220, "Ouvre CMF Hub sur", DIM);
-                    center(api, 244, "le telephone", DIM);
-                }
-                for i in 0..(self.list_n as usize).min(4) {
-                    let y = 134 + 46 * i as i16;
-                    api.rect(70, y, 326, 40, PANEL);
-                    api.text(84, y + 12, txt(&self.titles[i][..self.title_len[i] as usize]), FG);
-                }
-                button(api, 100, 330, 60, 40, PANEL, "<", FG);
-                button(api, 173, 330, 120, 40, RED, "Son tel", FG);
-                button(api, 306, 330, 60, 40, PANEL, ">", FG);
-                let mut t = Text::<24>::new();
-                t.num(u32::from(self.list_off) + 1).str("-").num((u32::from(self.list_off) + 4).min(u32::from(self.list_total)))
-                    .str("/").num(u32::from(self.list_total));
-                center(api, 382, t.as_str(), DIM);
-            } else {
-                center(api, 140, txt(&self.playing_title[..(self.playing_len as usize).min(22)]), FG);
-                center(api, 170, if self.state == 2 { "Pause" } else { "Lecture" }, DIM);
-                button(api, 90, 210, 80, 70, PANEL, "<<", FG);
-                button(api, 193, 210, 80, 70, RED, if self.state == 2 { "PLAY" } else { "||" }, FG);
-                button(api, 296, 210, 80, 70, PANEL, ">>", FG);
-                let mut t = Text::<16>::new();
-                t.str("Vol ").num(u32::from(self.volume)).str("%");
-                center(api, 296, t.as_str(), FG);
-                api.rect(113, 326, 240, 10, PANEL);
-                api.rect(113, 326, 240 * u16::from(self.volume) / 100, 10, RED);
-                button(api, 173, 360, 120, 36, PANEL, "Stop", FG);
-            }
-        }
-
-        fn draw_rec(&self) {
-            let api = self.api;
-            center(api, 104, "Dictaphone", DIM);
-            if self.recording {
-                api.rect(183, 150, 100, 100, RED);
-                center(api, 192, "STOP", FG);
-                let mut t = Text::<16>::new();
-                clock(&mut t, self.api.now().wrapping_sub(self.rec_start) / 1000);
-                center(api, 270, t.as_str(), FG);
-                let lvl = (self.rec_level.min(32767) * 200 / 32767) as u16;
-                api.rect(133, 304, 200, 8, PANEL);
-                api.rect(133, 304, lvl, 8, GREEN);
-                center(api, 330, "max 5:00", DIM);
-            } else {
-                api.rect(183, 150, 100, 100, RED);
-                center(api, 192, "REC", FG);
-                if self.index.n > 0 {
-                    let mut t = Text::<24>::new();
-                    t.str("En attente: ").num(u32::from(self.index.n));
-                    center(api, 270, t.as_str(), FG);
-                    if self.tx_id != 0 && self.tx_total > 0 {
-                        let mut p = Text::<24>::new();
-                        p.str("Envoi ").num(self.tx_acked * 100 / self.tx_total).str("%");
-                        center(api, 300, p.as_str(), GREEN);
-                    } else {
-                        button(api, 153, 330, 160, 40, PANEL, "Envoyer", FG);
-                    }
-                } else {
-                    center(api, 280, "Envoye au telephone", DIM);
-                    center(api, 304, "a l'arret", DIM);
-                }
-            }
-        }
-
-        fn draw_hotspot(&self) {
-            let api = self.api;
-            center(api, 104, "Point d'acces", DIM);
-            if !self.hs_known {
-                center(api, 210, "En attente du", DIM);
-                center(api, 234, "telephone...", DIM);
-                button(api, 133, 140, 200, 60, PANEL, "Demander", FG);
-                return;
-            }
-            if self.hs_on {
-                button(api, 133, 140, 200, 60, RED, "ARRETER", FG);
-            } else {
-                button(api, 133, 140, 200, 60, PANEL, "DEMARRER", FG);
-            }
-            if self.hs_on {
-                let mut t = Text::<24>::new();
-                t.num(u32::from(self.hs_n)).str(if self.hs_n == 1 { " appareil" } else { " appareils" });
-                center(api, 214, t.as_str(), FG);
-                let mut d = Text::<16>::new();
-                duration(&mut d, self.hs_dur);
-                let mut t = Text::<32>::new();
-                t.str("Duree ").str(d.as_str());
-                center(api, 238, t.as_str(), FG);
-                let mut s = Text::<16>::new();
-                size(&mut s, self.hs_kb);
-                let mut t = Text::<32>::new();
-                t.str(s.as_str());
-                if self.hs_limit_kb > 0 {
-                    let mut l = Text::<16>::new();
-                    size(&mut l, self.hs_limit_kb);
-                    t.str(" / ").str(l.as_str());
-                }
-                center(api, 262, t.as_str(), if self.hs_alert != 0 { RED } else { FG });
-                for i in 0..3 {
-                    let k = self.scroll + i;
-                    if k >= self.client_n {
-                        break;
-                    }
-                    let c = &self.clients[k];
-                    let mut d = Text::<16>::new();
-                    duration(&mut d, c.secs);
-                    let mut t = Text::<32>::new();
-                    t.str(txt(&c.name[..(c.len as usize).min(14)])).str(" ").str(d.as_str());
-                    center(api, 296 + 26 * i as i16, t.as_str(), DIM);
-                }
-            } else {
-                center(api, 226, "Point d'acces coupe", DIM);
-                let mut s = Text::<16>::new();
-                size(&mut s, self.hs_kb);
-                let mut t = Text::<32>::new();
-                t.str("Derniere: ").str(s.as_str());
-                if self.hs_kb > 0 {
-                    center(api, 252, t.as_str(), DIM);
-                }
-            }
-            let backend = match self.hs_backend {
-                1 => "via Shizuku",
-                2 => "via accessibilite",
-                3 => "via root",
-                _ => "aucun acces: voir app",
-            };
-            center(api, 384, backend, DIM);
         }
     }
 
-    fn inside(x: i16, y: i16, rx: i16, ry: i16, w: i16, h: i16) -> bool {
-        x >= rx && x < rx + w && y >= ry && y < ry + h
-    }
-
-    fn str_of(b: &[u8], n: u8) -> &str { core::str::from_utf8(&b[..(n as usize).min(b.len())]).unwrap_or("") }
-
-    fn center(api: &Api, y: i16, s: &str, color: u16) {
-        let n = s.len().min(28) as i16;
-        api.text(233 - 8 * n, y, s, color);
-    }
-
-    fn button(api: &Api, x: i16, y: i16, w: u16, h: u16, fill: u16, label: &str, color: u16) {
-        api.rect(x, y, w, h, fill);
-        api.text(x + w as i16 / 2 - 8 * label.len() as i16, y + h as i16 / 2 - 8, label, color);
+    fn str_of(b: &[u8], n: u8) -> &str {
+        core::str::from_utf8(&b[..(n as usize).min(b.len())]).unwrap_or("")
     }
 
     fn main(api: &'static Api) -> i32 {
@@ -1080,6 +983,7 @@ mod device {
         app.send(HELLO, &[1]);
         app.send(LIST_REQ, &[0, 0]);
         app.send(HS_REQ, &[0]);
+        app.send(PHONE_REQ, &[]);
         app.last_hello = api.now();
         app.start_tx();
         let mut was_hs_alert = false;
@@ -1091,7 +995,9 @@ mod device {
             if let Some(e) = api.event(wait as u32) {
                 match e.kind {
                     BUTTON => {
-                        if st!(UI).is_some() && app.screen != Screen::Home {
+                        if app.screen == Screen::HotspotQr {
+                            app.go(Screen::Hotspot);
+                        } else if app.screen != Screen::Home {
                             app.go(Screen::Home);
                         } else {
                             break;
@@ -1121,7 +1027,6 @@ mod device {
                             app.on_action(act);
                         }
                     }
-                    TOUCH_DOWN if st!(UI).is_none() => app.touch(e.x, e.y),
                     _ => {}
                 }
             }
@@ -1151,6 +1056,10 @@ mod device {
                 app.dirty = true;
             }
             let hs_poll = if app.hs_busy { 1000 } else { 3000 };
+            if (app.screen == Screen::Phone || app.screen == Screen::Home) && now.wrapping_sub(app.ph_last_req) > 3000 {
+                app.send(PHONE_REQ, &[]);
+                app.ph_last_req = now;
+            }
             if (app.screen == Screen::Hotspot || app.screen == Screen::Home) && now.wrapping_sub(app.hs_last_req) > hs_poll {
                 app.send(HS_REQ, &[0]);
                 app.hs_last_req = now;

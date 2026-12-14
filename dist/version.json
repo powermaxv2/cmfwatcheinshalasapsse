@@ -1,7 +1,7 @@
 {
-  "versionCode": 8,
-  "versionName": "0.8.0",
-  "watchVersion": 7,
-  "notes": "v0.8.0 : correction du compteur Mo/Go (repart bien de 0 Mo par session au lieu du total depuis le démarrage) et suppression des appareils fantômes (filtrage SoftAp + sous-réseau + vrais noms d'appareils DHCP). Pas besoin de reflasheer la montre si déjà en v7.",
+  "versionCode": 9,
+  "versionName": "0.9.0",
+  "watchVersion": 8,
+  "notes": "v0.9.0 (montre v8) : 1) Télécommande Téléphone (batterie/temp/alerte charge, lampe torche, son/vibreur/silence, DND, faire sonner fort, verrouillage écran Shizuku) ; 2) QR Code Wi-Fi du hotspot affichable au poignet ; 3) Diffusion du son du téléphone (Spotify, YouTube...) vers le haut-parleur de la montre.",
   "apkUrl": "https://raw.githubusercontent.com/powermaxv2/cmfwatcheinshalasapsse/main/dist/cmf-hub.apk"
 }

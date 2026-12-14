@@ -1,12 +1,14 @@
-// True native CMF Watch Pro 2 LVGL UI (v4): stock::page + native crown scroll + spacious stock cards.
+// Native CMF Watch Pro 2 LVGL UI (v8): Phone Remote (#1), Hotspot + Wi-Fi QR (#2), Music + System Capture (#3), Dictaphone.
 #![cfg(any(target_os = "none", wp2_sim))]
 
-use crate::logic::{clock, duration, size, Text};
+use crate::logic::{clock, duration, size, Text, ACT_DND, ACT_LOCK, ACT_RINGER, ACT_RING_LOUD, ACT_TORCH};
 use cmf_wp2_app::lv::{Align, Batch, Class, Ev, Flag, LongMode, Lv, Obj, Prop, StockFont, ROOT};
 use cmf_wp2_app::stock::{
     self, ACCENT, CIRCLE, GREY, ICON, ICON_X, INDICATOR, KNOB, LETTER_BG, PAD_R, PRESSED, ROW_BG, ROW_H,
     ROW_PRESSED, ROW_W, TEXT_X, WHITE,
 };
+
+pub const QR_SIDE: usize = 145;
 
 // Font slots: slot 0 = stock::FONT (F32M), plus 3 helper sizes.
 const F_SYS: i32 = stock::FONT as i32; // F32M
@@ -18,6 +20,7 @@ const F48: i32 = 3; // F48M
 const RED: i32 = 0xD8A4; // Nothing red #D71921
 const RED_DARK: i32 = 0x3800;
 const GREEN: i32 = 0x1D47; // emerald #18A838
+const BLUE: i32 = 0x245E; // Nothing/CMF azure #2088F0
 const DIM: i32 = 0x4A69;
 
 const CLICKED: i16 = 7;
@@ -25,10 +28,12 @@ const CLICKED: i16 = 7;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Screen {
     Home,
+    Phone,
     MusicList,
     MusicPlay,
     Rec,
     Hotspot,
+    HotspotQr,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -43,16 +48,30 @@ pub enum Action {
     PlayPause,
     NextTrack,
     StopMusic,
+    StartCapture,
     RecToggle,
     RecSync,
     HsToggle,
+    OpenQr,
+    PhoneAct(u8),
 }
 
 pub struct View<'a> {
     pub screen: Screen,
     pub phone_heard: bool,
     pub status: &'a str,
-    // music
+    // phone remote (#1)
+    pub ph_known: bool,
+    pub ph_batt: u8,
+    pub ph_charging: bool,
+    pub ph_temp_dc: i16,
+    pub ph_torch: bool,
+    pub ph_ringer: u8, // 0=silent, 1=vibrate, 2=normal
+    pub ph_dnd: bool,
+    pub ph_ringing: bool,
+    pub ph_alert_pct: u8,
+    pub ph_flags: u8, // bit0=shizuku, bit1=dnd_access
+    // music (#3)
     pub titles: &'a [&'a str; 8],
     pub list_n: u8,
     pub list_off: u16,
@@ -67,11 +86,11 @@ pub struct View<'a> {
     pub memos_n: u8,
     pub tx_active: bool,
     pub tx_pct: u8,
-    // hotspot
+    // hotspot (#2)
     pub hs_known: bool,
     pub hs_on: bool,
     pub hs_busy: bool,
-    pub hs_backend: u8, // 0 = none, 1 = Shizuku, 2 = Accessibility
+    pub hs_backend: u8,
     pub hs_n: u8,
     pub hs_dur: u32,
     pub hs_kb: u32,
@@ -79,6 +98,11 @@ pub struct View<'a> {
     pub hs_alert: u8,
     pub clients: &'a [(&'a str, u32); 8],
     pub client_n: usize,
+    // QR bitmap (#2)
+    pub qr_state: u8, // 0=loading, 1=ready, 2=not configured
+    pub qr_rev: u16,
+    pub qr_ssid: &'a str,
+    pub qr_px: &'static [u16],
 }
 
 pub struct Ui {
@@ -87,12 +111,27 @@ pub struct Ui {
     cur: Option<Screen>,
     page: Obj,
     back_btn: [Obj; 2],
-    // Home handles
-    home_row: [Obj; 3],
-    home_det: [Obj; 3],
+    // Home handles (4 cards + link footer)
+    home_row: [Obj; 4],
+    home_det: [Obj; 4],
     home_link: Obj,
     home_link_lbl: Obj,
+    // Phone remote handles (#1)
+    p_batt_val: Obj,
+    p_batt_sub: Obj,
+    p_batt_bar: Obj,
+    p_torch_btn: Obj,
+    p_torch_lbl: Obj,
+    p_ring_btn: Obj,
+    p_ring_lbl: Obj,
+    p_dnd_btn: Obj,
+    p_dnd_lbl: Obj,
+    p_find_btn: Obj,
+    p_find_lbl: Obj,
+    p_lock_btn: Obj,
+    p_lock_lbl: Obj,
     // MusicList handles
+    m_cap_btn: Obj,
     m_empty: Obj,
     m_empty_lbl: Obj,
     m_row: [Obj; 8],
@@ -120,6 +159,7 @@ pub struct Ui {
     // Hotspot handles
     h_btn: Obj,
     h_btn_lbl: Obj,
+    h_qr_btn: Obj,
     h_dur: Obj,
     h_kb: Obj,
     h_bar: Obj,
@@ -128,12 +168,17 @@ pub struct Ui {
     h_cli_row: [Obj; 8],
     h_cli_name: [Obj; 8],
     h_cli_dur: [Obj; 8],
+    // HotspotQr handles (#2)
+    q_img: Obj,
+    q_msg: Obj,
+    q_ssid: Obj,
+    q_drawn_rev: u16,
+    q_img_ok: bool,
 }
 
 impl Ui {
     pub fn new(lv: Lv) -> Option<Self> {
         let mut b = Batch::new()?;
-        // Open fonts in their own batches so a missing font never cancels the rest.
         for (slot, font) in [
             (stock::FONT, stock::SYSTEM_FONT),
             (F24 as u8, StockFont::F24M),
@@ -152,10 +197,24 @@ impl Ui {
             cur: None,
             page: ROOT,
             back_btn: [ROOT; 2],
-            home_row: [ROOT; 3],
-            home_det: [ROOT; 3],
+            home_row: [ROOT; 4],
+            home_det: [ROOT; 4],
             home_link: ROOT,
             home_link_lbl: ROOT,
+            p_batt_val: ROOT,
+            p_batt_sub: ROOT,
+            p_batt_bar: ROOT,
+            p_torch_btn: ROOT,
+            p_torch_lbl: ROOT,
+            p_ring_btn: ROOT,
+            p_ring_lbl: ROOT,
+            p_dnd_btn: ROOT,
+            p_dnd_lbl: ROOT,
+            p_find_btn: ROOT,
+            p_find_lbl: ROOT,
+            p_lock_btn: ROOT,
+            p_lock_lbl: ROOT,
+            m_cap_btn: ROOT,
             m_empty: ROOT,
             m_empty_lbl: ROOT,
             m_row: [ROOT; 8],
@@ -180,6 +239,7 @@ impl Ui {
             r_hint: ROOT,
             h_btn: ROOT,
             h_btn_lbl: ROOT,
+            h_qr_btn: ROOT,
             h_dur: ROOT,
             h_kb: ROOT,
             h_bar: ROOT,
@@ -188,6 +248,11 @@ impl Ui {
             h_cli_row: [ROOT; 8],
             h_cli_name: [ROOT; 8],
             h_cli_dur: [ROOT; 8],
+            q_img: ROOT,
+            q_msg: ROOT,
+            q_ssid: ROOT,
+            q_drawn_rev: 0,
+            q_img_ok: false,
         })
     }
 
@@ -201,19 +266,42 @@ impl Ui {
         match self.cur? {
             Screen::Home => {
                 if self.home_row[0].0 == h {
-                    return Some(Action::Open(Screen::MusicList));
+                    return Some(Action::Open(Screen::Phone));
                 }
                 if self.home_row[1].0 == h {
-                    return Some(Action::Open(Screen::Rec));
+                    return Some(Action::Open(Screen::Hotspot));
                 }
                 if self.home_row[2].0 == h {
-                    return Some(Action::Open(Screen::Hotspot));
+                    return Some(Action::Open(Screen::MusicList));
+                }
+                if self.home_row[3].0 == h {
+                    return Some(Action::Open(Screen::Rec));
                 }
                 if self.home_link.0 == h {
                     return Some(Action::RetryLink);
                 }
             }
+            Screen::Phone => {
+                if self.p_torch_btn.0 == h {
+                    return Some(Action::PhoneAct(ACT_TORCH));
+                }
+                if self.p_ring_btn.0 == h {
+                    return Some(Action::PhoneAct(ACT_RINGER));
+                }
+                if self.p_dnd_btn.0 == h {
+                    return Some(Action::PhoneAct(ACT_DND));
+                }
+                if self.p_find_btn.0 == h {
+                    return Some(Action::PhoneAct(ACT_RING_LOUD));
+                }
+                if self.p_lock_btn.0 == h {
+                    return Some(Action::PhoneAct(ACT_LOCK));
+                }
+            }
             Screen::MusicList => {
+                if self.m_cap_btn.0 == h {
+                    return Some(Action::StartCapture);
+                }
                 if self.m_empty.0 == h {
                     return Some(Action::RetryLink);
                 }
@@ -255,7 +343,11 @@ impl Ui {
                 if self.h_btn.0 == h {
                     return Some(Action::HsToggle);
                 }
+                if self.h_qr_btn.0 == h {
+                    return Some(Action::OpenQr);
+                }
             }
+            Screen::HotspotQr => {}
         }
         None
     }
@@ -273,10 +365,24 @@ impl Ui {
         }
         self.page = ROOT;
         self.back_btn = [ROOT; 2];
-        self.home_row = [ROOT; 3];
-        self.home_det = [ROOT; 3];
+        self.home_row = [ROOT; 4];
+        self.home_det = [ROOT; 4];
         self.home_link = ROOT;
         self.home_link_lbl = ROOT;
+        self.p_batt_val = ROOT;
+        self.p_batt_sub = ROOT;
+        self.p_batt_bar = ROOT;
+        self.p_torch_btn = ROOT;
+        self.p_torch_lbl = ROOT;
+        self.p_ring_btn = ROOT;
+        self.p_ring_lbl = ROOT;
+        self.p_dnd_btn = ROOT;
+        self.p_dnd_lbl = ROOT;
+        self.p_find_btn = ROOT;
+        self.p_find_lbl = ROOT;
+        self.p_lock_btn = ROOT;
+        self.p_lock_lbl = ROOT;
+        self.m_cap_btn = ROOT;
         self.m_empty = ROOT;
         self.m_empty_lbl = ROOT;
         self.m_row = [ROOT; 8];
@@ -301,6 +407,7 @@ impl Ui {
         self.r_hint = ROOT;
         self.h_btn = ROOT;
         self.h_btn_lbl = ROOT;
+        self.h_qr_btn = ROOT;
         self.h_dur = ROOT;
         self.h_kb = ROOT;
         self.h_bar = ROOT;
@@ -309,6 +416,11 @@ impl Ui {
         self.h_cli_row = [ROOT; 8];
         self.h_cli_name = [ROOT; 8];
         self.h_cli_dur = [ROOT; 8];
+        self.q_img = ROOT;
+        self.q_msg = ROOT;
+        self.q_ssid = ROOT;
+        self.q_drawn_rev = 0;
+        self.q_img_ok = false;
     }
 
     pub fn sync(&mut self, v: &View<'_>) {
@@ -316,20 +428,24 @@ impl Ui {
             self.clear_screen();
             match v.screen {
                 Screen::Home => self.build_home(),
+                Screen::Phone => self.build_phone(),
                 Screen::MusicList => self.build_music_list(),
                 Screen::MusicPlay => self.build_music_play(),
                 Screen::Rec => self.build_rec(),
                 Screen::Hotspot => self.build_hotspot(),
+                Screen::HotspotQr => self.build_hotspot_qr(),
             }
             self.cur = Some(v.screen);
             let _ = self.b.submit(&self.lv);
         }
         match v.screen {
             Screen::Home => self.update_home(v),
+            Screen::Phone => self.update_phone(v),
             Screen::MusicList => self.update_music_list(v),
             Screen::MusicPlay => self.update_music_play(v),
             Screen::Rec => self.update_rec(v),
             Screen::Hotspot => self.update_hotspot(v),
+            Screen::HotspotQr => self.update_hotspot_qr(v),
         }
         let _ = self.b.submit(&self.lv);
     }
@@ -342,9 +458,10 @@ impl Ui {
         let _ = stock::title(&mut self.b, page, "CMF Hub");
 
         let items = [
+            ("T", BLUE, "Telephone"),
+            ("H", GREEN, "Hotspot"),
             ("M", ACCENT, "Musique"),
             ("D", RED, "Dictaphone"),
-            ("H", GREEN, "Hotspot"),
         ];
         for (i, (letter, col, name)) in items.iter().enumerate() {
             self.flush_room();
@@ -359,6 +476,68 @@ impl Ui {
         self.home_link_lbl = lbl;
     }
 
+    fn build_phone(&mut self) {
+        let Ok((page, _bar)) = stock::page(&mut self.b) else { return };
+        self.page = page;
+        if let Ok(t) = stock::title(&mut self.b, page, "Telephone") {
+            let _ = self.b.flags(t, &[Flag::Clickable], &[]);
+            let _ = self.b.events(t, &[Ev::Clicked]);
+            self.back_btn[0] = t;
+        }
+
+        // Battery hero card
+        let card = stock::card(&mut self.b, page, 142).unwrap_or(ROOT);
+        let bv = label(&mut self.b, card, "--%", F48, WHITE);
+        let _ = self.b.align(bv, Align::TopMid, 0, 14);
+        self.p_batt_val = bv;
+
+        let bs = label(&mut self.b, card, "En attente du tel...", F18, GREY);
+        let _ = self.b.align(bs, Align::TopMid, 0, 74);
+        self.p_batt_sub = bs;
+
+        let bar = self.b.create(Class::Bar, card).unwrap_or(ROOT);
+        let _ = self.b.size(bar, 356, 10);
+        let _ = self.b.align(bar, Align::BottomMid, 0, -18);
+        let _ = self.b.style(bar, Prop::Radius, 0, CIRCLE);
+        let _ = self.b.style(bar, Prop::Radius, INDICATOR, CIRCLE);
+        let _ = self.b.style(bar, Prop::BgColor, 0, ROW_PRESSED);
+        let _ = self.b.style(bar, Prop::BgOpa, 0, 255);
+        let _ = self.b.style(bar, Prop::BgColor, INDICATOR, GREEN);
+        let _ = self.b.style(bar, Prop::BgOpa, INDICATOR, 255);
+        self.p_batt_bar = bar;
+
+        self.flush_room();
+        let (b1, l1) = stock_btn(&mut self.b, page, 92, ROW_BG, "Torche : OFF");
+        let _ = self.b.style(l1, Prop::TextFont, 0, F24);
+        self.p_torch_btn = b1;
+        self.p_torch_lbl = l1;
+
+        let (b2, l2) = stock_btn(&mut self.b, page, 92, ROW_BG, "Mode : Sonnerie");
+        let _ = self.b.style(l2, Prop::TextFont, 0, F24);
+        self.p_ring_btn = b2;
+        self.p_ring_lbl = l2;
+
+        self.flush_room();
+        let (b3, l3) = stock_btn(&mut self.b, page, 92, ROW_BG, "DND : OFF");
+        let _ = self.b.style(l3, Prop::TextFont, 0, F24);
+        self.p_dnd_btn = b3;
+        self.p_dnd_lbl = l3;
+
+        let (b4, l4) = stock_btn(&mut self.b, page, 92, ROW_BG, "Faire sonner tel");
+        let _ = self.b.style(l4, Prop::TextFont, 0, F24);
+        self.p_find_btn = b4;
+        self.p_find_lbl = l4;
+
+        self.flush_room();
+        let (b5, l5) = stock_btn(&mut self.b, page, 92, ROW_BG, "Verrouiller ecran");
+        let _ = self.b.style(l5, Prop::TextFont, 0, F24);
+        self.p_lock_btn = b5;
+        self.p_lock_lbl = l5;
+
+        let (bk, _) = stock_btn(&mut self.b, page, 84, ROW_BG, "Retour");
+        self.back_btn[1] = bk;
+    }
+
     fn build_music_list(&mut self) {
         let Ok((page, _bar)) = stock::page(&mut self.b) else { return };
         self.page = page;
@@ -367,6 +546,10 @@ impl Ui {
             let _ = self.b.events(t, &[Ev::Clicked]);
             self.back_btn[0] = t;
         }
+
+        let (cap, cl) = stock_btn(&mut self.b, page, 94, ACCENT, "Son du telephone");
+        let _ = self.b.style(cl, Prop::TextFont, 0, F24);
+        self.m_cap_btn = cap;
 
         let (empty, elbl) = stock_btn(&mut self.b, page, 112, ROW_BG, "Aucune musique");
         let _ = self.b.style(elbl, Prop::TextFont, 0, F24);
@@ -443,7 +626,7 @@ impl Ui {
         let _ = self.b.align(next, Align::Center, 124, 6);
         self.m_next_tr = next;
 
-        let vl = label(&mut self.b, page, "VOL 60%", F18, GREY);
+        let vl = label(&mut self.b, page, "VOL 55%", F18, GREY);
         let _ = self.b.align(vl, Align::BottomMid, 0, -98);
         self.m_vol_lbl = vl;
 
@@ -538,12 +721,14 @@ impl Ui {
             self.back_btn[0] = t;
         }
 
-        // 1. Huge ON/OFF Pill Button
         let (btn, blbl) = stock_btn(&mut self.b, page, 102, ACCENT, "Lancer hotspot");
         self.h_btn = btn;
         self.h_btn_lbl = blbl;
 
-        // 2. Big Stats Card (Duration + Data + Quota Bar)
+        let (qbtn, qlbl) = stock_btn(&mut self.b, page, 84, ROW_BG, "QR Code Wi-Fi");
+        let _ = self.b.style(qlbl, Prop::TextFont, 0, F24);
+        self.h_qr_btn = qbtn;
+
         let stats = stock::card(&mut self.b, page, 136).unwrap_or(ROOT);
         let l1 = label(&mut self.b, stats, "DUREE", F18, GREY);
         let _ = self.b.align(l1, Align::TopLeft, 36, 18);
@@ -568,13 +753,11 @@ impl Ui {
         let _ = self.b.style(bar, Prop::BgOpa, INDICATOR, 255);
         self.h_bar = bar;
 
-        // 3. Backend / Link status line
         let hint = label(&mut self.b, page, "", F18, GREY);
         let _ = self.b.size(hint, ROW_W - 24, 42);
         let _ = self.b.style(hint, Prop::TextAlign, 0, 2);
         self.h_hint = hint;
 
-        // 4. Connected Clients Header + up to 8 cards
         let ch = label(&mut self.b, page, "Appareils (0)", F24, GREY);
         let _ = self.b.size(ch, ROW_W, 36);
         let _ = self.b.style(ch, Prop::TextAlign, 0, 2);
@@ -599,10 +782,85 @@ impl Ui {
         self.back_btn[1] = bk;
     }
 
+    fn build_hotspot_qr(&mut self) {
+        let page = panel(&mut self.b, ROOT, 466, 466, 0, 0, 0);
+        let _ = self.b.align(page, Align::Center, 0, 0);
+        self.page = page;
+
+        let t = label(&mut self.b, page, "QR Wi-Fi", F24, ACCENT);
+        let _ = self.b.align(t, Align::TopMid, 0, 40);
+        let _ = self.b.flags(t, &[Flag::Clickable], &[]);
+        let _ = self.b.events(t, &[Ev::Clicked]);
+        self.back_btn[0] = t;
+
+        // Big crisp white rounded card (gives an abundant quiet zone around the 145x145 bitmap!)
+        let box_w = panel(&mut self.b, page, 232, 232, 26, WHITE, 255);
+        let _ = self.b.align(box_w, Align::Center, 0, -4);
+
+        // Submit container before probing Class::Image in its own batch (older loaders reject Class::Image cleanly)
+        let _ = self.b.submit(&self.lv);
+        if let Ok(img) = self.b.image(box_w) {
+            let _ = self.b.align(img, Align::Center, 0, 0);
+            if self.b.submit(&self.lv).is_ok() {
+                self.q_img = img;
+                self.q_img_ok = true;
+            }
+        }
+
+        let msg = label(&mut self.b, box_w, "Chargement...", F18, 0x0000);
+        let _ = self.b.size(msg, 204, 120);
+        let _ = self.b.style(msg, Prop::TextAlign, 0, 2);
+        let _ = self.b.align(msg, Align::Center, 0, 0);
+        self.q_msg = msg;
+
+        let ssid = label(&mut self.b, page, "", F24, WHITE);
+        let _ = self.b.size(ssid, 340, 34);
+        let _ = self.b.style(ssid, Prop::TextAlign, 0, 2);
+        let _ = self.b.long_mode(ssid, LongMode::Dot);
+        let _ = self.b.align(ssid, Align::BottomMid, 0, -68);
+        self.q_ssid = ssid;
+
+        let bk = panel(&mut self.b, page, 160, 44, CIRCLE, ROW_BG, 255);
+        let _ = self.b.style(bk, Prop::BgColor, PRESSED, ROW_PRESSED);
+        let _ = self.b.flags(bk, &[Flag::Clickable], &[Flag::Scrollable]);
+        let _ = self.b.events(bk, &[Ev::Clicked]);
+        let _ = self.b.align(bk, Align::BottomMid, 0, -16);
+        let bl = label(&mut self.b, bk, "Retour", F18, WHITE);
+        let _ = self.b.align(bl, Align::Center, 0, 0);
+        self.back_btn[1] = bk;
+    }
+
     // ==================== UPDATE IN PLACE ====================
 
     fn update_home(&mut self, v: &View<'_>) {
-        // Music detail
+        // 0: Telephone battery detail
+        let mut pd = Text::<16>::new();
+        if v.ph_known {
+            pd.num(u32::from(v.ph_batt));
+            pd.str(if v.ph_charging { "%+" } else { "%" });
+        } else {
+            pd.str("--");
+        }
+        let _ = self.b.text(self.home_det[0], pd.as_str());
+        let _ = self.b.style(
+            self.home_det[0],
+            Prop::TextColor,
+            0,
+            if v.ph_charging { GREEN } else if v.ph_known && v.ph_batt <= 15 { RED } else { GREY },
+        );
+
+        // 1: Hotspot detail
+        let hd = if !v.phone_heard || !v.hs_known {
+            "?"
+        } else if v.hs_on {
+            "Actif"
+        } else {
+            "Off"
+        };
+        let _ = self.b.text(self.home_det[1], hd);
+        let _ = self.b.style(self.home_det[1], Prop::TextColor, 0, if v.hs_on { GREEN } else { GREY });
+
+        // 2: Music detail
         let mut md = Text::<16>::new();
         if v.state == 1 {
             md.str("Play");
@@ -611,9 +869,9 @@ impl Ui {
         } else if v.list_total > 0 {
             md.num(u32::from(v.list_total));
         }
-        let _ = self.b.text(self.home_det[0], md.as_str());
+        let _ = self.b.text(self.home_det[2], md.as_str());
 
-        // Rec detail
+        // 3: Dictaphone detail
         let mut rd = Text::<16>::new();
         if v.recording {
             rd.str("REC");
@@ -622,25 +880,9 @@ impl Ui {
         } else {
             rd.str("Pret");
         }
-        let _ = self.b.text(self.home_det[1], rd.as_str());
+        let _ = self.b.text(self.home_det[3], rd.as_str());
 
-        // Hotspot detail
-        let hd = if !v.phone_heard || !v.hs_known {
-            "?"
-        } else if v.hs_on {
-            "Actif"
-        } else {
-            "Off"
-        };
-        let _ = self.b.text(self.home_det[2], hd);
-        let _ = self.b.style(
-            self.home_det[2],
-            Prop::TextColor,
-            0,
-            if v.hs_on { GREEN } else { GREY },
-        );
-
-        // Phone link footer
+        // Link footer
         if v.phone_heard {
             let _ = self.b.text(self.home_link_lbl, "Telephone connecte");
             let _ = self.b.style(self.home_link_lbl, Prop::TextColor, 0, GREEN);
@@ -650,6 +892,61 @@ impl Ui {
         }
     }
 
+    fn update_phone(&mut self, v: &View<'_>) {
+        if !v.ph_known {
+            let _ = self.b.text(self.p_batt_val, "--%");
+            let _ = self.b.text(self.p_batt_sub, "En attente du tel...");
+            let _ = self.b.value(self.p_batt_bar, 0, false);
+            return;
+        }
+        let mut bv = Text::<12>::new();
+        bv.num(u32::from(v.ph_batt));
+        bv.str("%");
+        let _ = self.b.text(self.p_batt_val, bv.as_str());
+        let batt_col = if v.ph_charging { GREEN } else if v.ph_batt <= 15 { RED } else { WHITE };
+        let _ = self.b.style(self.p_batt_val, Prop::TextColor, 0, batt_col);
+        let _ = self.b.value(self.p_batt_bar, i32::from(v.ph_batt.min(100)), false);
+        let _ = self.b.style(
+            self.p_batt_bar,
+            Prop::BgColor,
+            INDICATOR,
+            if v.ph_charging { GREEN } else if v.ph_batt <= 15 { RED } else { BLUE },
+        );
+
+        let mut sub = Text::<32>::new();
+        sub.str(if v.ph_charging { "En charge" } else { "Batterie" });
+        if v.ph_temp_dc > 0 {
+            sub.str(" · ");
+            sub.num((v.ph_temp_dc / 10) as u32);
+            sub.str(" C");
+        }
+        if v.ph_alert_pct > 0 {
+            sub.str(" · Alerte ");
+            sub.num(u32::from(v.ph_alert_pct));
+            sub.str("%");
+        }
+        let _ = self.b.text(self.p_batt_sub, sub.as_str());
+
+        let _ = self.b.style(self.p_torch_btn, Prop::BgColor, 0, if v.ph_torch { ACCENT } else { ROW_BG });
+        let _ = self.b.text(self.p_torch_lbl, if v.ph_torch { "Torche : ON" } else { "Torche : OFF" });
+
+        let r_txt = match v.ph_ringer {
+            0 => "Mode : Silence",
+            1 => "Mode : Vibreur",
+            _ => "Mode : Sonnerie",
+        };
+        let _ = self.b.text(self.p_ring_lbl, r_txt);
+
+        let _ = self.b.style(self.p_dnd_btn, Prop::BgColor, 0, if v.ph_dnd { BLUE } else { ROW_BG });
+        let _ = self.b.text(self.p_dnd_lbl, if v.ph_dnd { "Ne pas deranger : ON" } else { "Ne pas deranger : OFF" });
+
+        let _ = self.b.style(self.p_find_btn, Prop::BgColor, 0, if v.ph_ringing { RED } else { ROW_BG });
+        let _ = self.b.text(self.p_find_lbl, if v.ph_ringing { "Arreter sonnerie" } else { "Faire sonner tel" });
+
+        let has_shizuku = (v.ph_flags & 1) != 0;
+        let _ = self.b.text(self.p_lock_lbl, if has_shizuku { "Verrouiller ecran" } else { "Verrouiller (Shizuku)" });
+    }
+
     fn update_music_list(&mut self, v: &View<'_>) {
         let empty = v.list_n == 0;
         set_visible(&mut self.b, self.m_empty, empty);
@@ -657,7 +954,7 @@ impl Ui {
             let msg = if !v.phone_heard {
                 "Tel non connecte\nOuvre CMF Hub"
             } else {
-                "Aucune musique\nAutoriser sur tel"
+                "Aucun fichier local\n(ou Son du telephone)"
             };
             let _ = self.b.text(self.m_empty_lbl, msg);
         }
@@ -806,6 +1103,31 @@ impl Ui {
                 duration(&mut cd, secs);
                 let _ = self.b.text(self.h_cli_dur[i], cd.as_str());
             }
+        }
+    }
+
+    fn update_hotspot_qr(&mut self, v: &View<'_>) {
+        let _ = self.b.text(self.q_ssid, v.qr_ssid);
+        if v.qr_state == 1 && self.q_img_ok {
+            set_visible(&mut self.b, self.q_msg, false);
+            set_visible(&mut self.b, self.q_img, true);
+            if self.q_drawn_rev != v.qr_rev {
+                let _ = self.b.set_image(self.q_img, v.qr_px, QR_SIDE as u16, QR_SIDE as u16);
+                self.q_drawn_rev = v.qr_rev;
+            }
+        } else {
+            if self.q_img_ok {
+                set_visible(&mut self.b, self.q_img, false);
+            }
+            set_visible(&mut self.b, self.q_msg, true);
+            let txt = if v.qr_state == 2 {
+                "Saisissez SSID\net mot de passe\ndans CMF Hub"
+            } else if v.qr_state == 1 && !self.q_img_ok {
+                "Loader ancien\n(maj loader FMC)"
+            } else {
+                "Chargement QR..."
+            };
+            let _ = self.b.text(self.q_msg, txt);
         }
     }
 }

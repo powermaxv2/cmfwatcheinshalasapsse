@@ -14,6 +14,9 @@ pub const REC_CHUNK: u8 = 0x21;
 pub const REC_END: u8 = 0x22;
 pub const HS_REQ: u8 = 0x30;
 pub const HS_TOGGLE: u8 = 0x31;
+pub const HS_QR_REQ: u8 = 0x32;
+pub const PHONE_REQ: u8 = 0x40;
+pub const PHONE_ACT: u8 = 0x41;
 // phone -> watch
 pub const ITEM: u8 = 0x18;
 pub const OPEN: u8 = 0x19;
@@ -23,12 +26,20 @@ pub const STATE: u8 = 0x1C;
 pub const REC_ACK: u8 = 0x28;
 pub const HS_STATE: u8 = 0x38;
 pub const HS_CLIENT: u8 = 0x39;
+pub const HS_QR_CHUNK: u8 = 0x3A;
+pub const PHONE_STATE: u8 = 0x48;
 
 pub const CTRL_PAUSE: u8 = 0;
 pub const CTRL_NEXT: u8 = 1;
 pub const CTRL_PREV: u8 = 2;
 pub const CTRL_STOP: u8 = 3;
 pub const CTRL_CAPTURE: u8 = 4;
+
+pub const ACT_TORCH: u8 = 0;
+pub const ACT_RINGER: u8 = 1;
+pub const ACT_DND: u8 = 2;
+pub const ACT_RING_LOUD: u8 = 3;
+pub const ACT_LOCK: u8 = 4;
 
 /// Longest record chunk of a voice memo (message max 128 = 2 prefix + 1 cmd + 2 id + 4 offset + data).
 pub const CHUNK: usize = 110;
@@ -49,6 +60,10 @@ pub fn parse(msg: &[u8]) -> Option<(u8, &[u8])> {
 
 pub fn u16le(b: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
+}
+
+pub fn i16le(b: &[u8], at: usize) -> Option<i16> {
+    Some(i16::from_le_bytes([*b.get(at)?, *b.get(at + 1)?]))
 }
 
 pub fn u32le(b: &[u8], at: usize) -> Option<u32> {
@@ -388,5 +403,51 @@ mod tests {
         assert_eq!(ix.n, 1);
         assert_eq!(ix.memos[0].id, 2);
         assert_eq!(Index::decode(&[0; 5]).next_id, 1);
+    }
+
+    #[test]
+    fn qr_renders_scaled_and_centered() {
+        // 21x21 QR with top-left module (0,0) dark and (1,0) light
+        let mut bits = [0u8; 64];
+        bits[0] = 0x80; // bit 0 (MSB first) = dark
+        let mut px = [0u16; 145 * 145];
+        render_qr_rgb565(&bits, 21, &mut px, 145);
+        // scale = 145 / 21 = 6, drawn = 126, pad = (145 - 126) / 2 = 9
+        assert_eq!(px[0], 0xFFFF, "top-left margin is white");
+        assert_eq!(px[9 * 145 + 9], 0x0000, "module (0,0) is black");
+        assert_eq!(px[14 * 145 + 14], 0x0000, "module (0,0) bottom-right pixel is black");
+        assert_eq!(px[9 * 145 + 15], 0xFFFF, "module (1,0) is white");
+    }
+}
+
+/// Renders a packed 1-bit QR matrix (`modules x modules`, MSB-first per byte) into a `side x side` RGB565 buffer
+/// using crisp integer scaling, centered on a white background (`0xFFFF`).
+pub fn render_qr_rgb565(bits: &[u8], modules: usize, dst: &mut [u16], side: usize) {
+    dst.fill(0xFFFF);
+    if modules == 0 || modules > side || dst.len() < side * side {
+        return;
+    }
+    let scale = side / modules;
+    if scale == 0 {
+        return;
+    }
+    let drawn = modules * scale;
+    let pad = (side - drawn) / 2;
+    for my in 0..modules {
+        let row_y = pad + my * scale;
+        for mx in 0..modules {
+            let bit_idx = my * modules + mx;
+            let byte = bits.get(bit_idx >> 3).copied().unwrap_or(0);
+            let dark = (byte & (0x80 >> (bit_idx & 7))) != 0;
+            if dark {
+                let col_x = pad + mx * scale;
+                for dy in 0..scale {
+                    let base = (row_y + dy) * side + col_x;
+                    for dx in 0..scale {
+                        dst[base + dx] = 0x0000;
+                    }
+                }
+            }
+        }
     }
 }

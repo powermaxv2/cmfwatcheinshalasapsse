@@ -20,6 +20,10 @@ private const val TAG = "CmfHub"
 object HubService {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var player: Job? = null
+    @Volatile private var activeSession: KSession? = null
+    @Volatile private var liveSeq = 0
+    @Volatile private var liveSent = 0
+    @Volatile private var liveActive = false
     @Volatile private var consumed = 0
     @Volatile private var paused = false
     private var tracks = listOf<Track>()
@@ -30,25 +34,83 @@ object HubService {
 
     class Track(val id: Long, val title: String)
 
+    fun attachSession(s: KSession) { activeSession = s }
+    fun detachSession(s: KSession) { if (activeSession === s) activeSession = null }
+
+    suspend fun pushPhoneState(ctx: Context, forceAlert: Boolean = false) {
+        val s = activeSession ?: return
+        runCatching { PhoneRemote.report(ctx, s, forceAlert) }
+    }
+
+    suspend fun openLiveCapture(title: String) {
+        val s = activeSession ?: return
+        player?.cancelAndJoin()
+        player = null
+        current = -1
+        paused = false
+        consumed = 0
+        creditRoom = 48
+        liveSeq = 0
+        liveSent = 0
+        liveActive = true
+        runCatching {
+            s.out(Hub.frame(Hub.OPEN, byteArrayOf(1), title.toByteArray()))
+            s.out(Hub.frame(Hub.STATE, byteArrayOf(1), title.toByteArray()))
+        }
+    }
+
+    suspend fun sendLiveAudioBlock(adpcmBlock: ByteArray): Boolean {
+        val s = activeSession ?: return false
+        if (!liveActive) return false
+        var waited = 0
+        while (liveActive && (paused || ((liveSent - consumed) and 0xFFFF) >= 40)) {
+            delay(8)
+            waited += 8
+            if (waited > 4000) return false
+        }
+        if (!liveActive) return false
+        return runCatching {
+            s.out(Hub.frame(Hub.ADPCM, Hub.u16(liveSeq++), adpcmBlock))
+            liveSent = liveSeq and 0xFFFF
+            true
+        }.getOrDefault(false)
+    }
+
+    suspend fun closeLiveCapture() {
+        liveActive = false
+        val s = activeSession ?: return
+        runCatching {
+            s.out(Hub.frame(Hub.CLOSE))
+            s.out(Hub.frame(Hub.STATE, byteArrayOf(0)))
+        }
+    }
+
     private suspend fun KSession.out(m: ByteArray) = kLock.withLock { send(m) }
 
     suspend fun handle(ctx: Context, s: KSession, m: ByteArray) {
         val b = m.copyOfRange(3, m.size)
         when (m[2].toInt() and 255) {
-            Hub.HELLO -> Hotspot.report(ctx, s)
+            Hub.HELLO -> { activeSession = s; Hotspot.report(ctx, s); PhoneRemote.report(ctx, s) }
             Hub.LIST_REQ -> { val off = if (b.size >= 2) Hub.rd16(b, 0) else 0; if (off == 0 || tracks.isEmpty()) tracks = withContext(Dispatchers.IO) { scan(ctx) }; list(s, off) }
             Hub.PLAY -> play(ctx, s, Hub.rd16(b, 0))
             Hub.CTRL -> when (b.firstOrNull()?.toInt()) {
                 0 -> { paused = !paused; s.out(Hub.frame(Hub.STATE, byteArrayOf(if (paused) 2 else 1), title().toByteArray())) }
                 1 -> play(ctx, s, (current + 1).mod(tracks.size.coerceAtLeast(1)))
                 2 -> play(ctx, s, (current - 1).mod(tracks.size.coerceAtLeast(1)))
-                3 -> stop(s)
+                3 -> { HubCaptureService.stop(ctx); liveActive = false; stop(s) }
+                4 -> if (!HubCaptureService.active.value) HubCaptureService.notifyConsentNeeded(ctx)
                 else -> Unit
             }
             Hub.CREDIT -> consumed = Hub.rd16(b, 0).let { c -> c } .also { creditRoom = b.getOrNull(2)?.toInt()?.and(255) ?: 0 }
             Hub.REC_META, Hub.REC_CHUNK, Hub.REC_END -> record(ctx, s, m[2].toInt() and 255, b)
             Hub.HS_REQ -> Hotspot.report(ctx, s)
             Hub.HS_TOGGLE -> scope.launch { Hotspot.toggle(ctx, b.firstOrNull()?.toInt() ?: 2); runCatching { Hotspot.report(ctx, s) }; delay(1200); runCatching { Hotspot.report(ctx, s) } }
+            Hub.HS_QR_REQ -> scope.launch { runCatching { Hotspot.sendQr(ctx, s) } }
+            Hub.PHONE_REQ -> PhoneRemote.report(ctx, s)
+            Hub.PHONE_ACT -> scope.launch {
+                PhoneRemote.perform(ctx, b.firstOrNull()?.toInt()?.and(255) ?: return@launch)
+                runCatching { PhoneRemote.report(ctx, s) }
+            }
         }
     }
 

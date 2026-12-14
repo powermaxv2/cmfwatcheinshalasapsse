@@ -13,7 +13,7 @@ import rikka.shizuku.Shizuku
 import tools.fmc.companion.BuildConfig
 
 private const val TAG = "CmfTetherClient"
-private const val CONTRACT_VER = 3
+private const val CONTRACT_VER = 4
 
 /** Binds and talks to HubTetherUserService inside Shizuku's UID 2000 shell process. */
 object TetherUserClient {
@@ -23,6 +23,8 @@ object TetherUserClient {
         val bytes: Long,
         val clients: List<Triple<String, String, String?>>, // (mac, ip, hostname)
     )
+
+    data class SoftApCreds(val ssid: String, val pass: String, val sec: String)
 
     private val lock = Mutex()
     @Volatile private var bound: IHubTetherService? = null
@@ -86,6 +88,42 @@ object TetherUserClient {
         }.getOrElse {
             bound = null
             false to "UserService stop: ${it.message}"
+        }
+    }
+
+    suspend fun lockScreen(): Pair<Boolean, String> {
+        val svc = getService() ?: return false to "Shizuku requis pour verrouiller"
+        return runCatching {
+            val o = JSONObject(svc.lockScreen())
+            o.optBoolean("ok", false) to o.optString("detail", "")
+        }.getOrElse {
+            bound = null
+            false to "lockScreen: ${it.message}"
+        }
+    }
+
+    suspend fun setDnd(enable: Boolean): Pair<Boolean, String> {
+        val svc = getService() ?: return false to "Shizuku indisponible"
+        return runCatching {
+            val o = JSONObject(svc.setDnd(enable))
+            o.optBoolean("ok", false) to o.optString("detail", "")
+        }.getOrElse {
+            bound = null
+            false to "setDnd: ${it.message}"
+        }
+    }
+
+    suspend fun readSoftApConfig(): SoftApCreds? {
+        val svc = getService() ?: return null
+        return runCatching {
+            val o = JSONObject(svc.readSoftApConfig())
+            if (!o.optBoolean("ok", false)) return null
+            val ssid = o.optString("ssid", "")
+            if (ssid.isBlank()) return null
+            SoftApCreds(ssid, o.optString("pass", ""), o.optString("sec", "WPA"))
+        }.getOrElse {
+            bound = null
+            null
         }
     }
 

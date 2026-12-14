@@ -81,6 +81,7 @@ class RpcService : Service() {
             return START_NOT_STICKY
         }
         tools.fmc.companion.hub.Hotspot.registerReceiver(this)
+        tools.fmc.companion.hub.PhoneRemote.register(this)
         tools.fmc.companion.hub.HubLink.update(serviceRunning = true, status = "Connexion BLE…")
         if (job == null) job = scope.launch { run() }
         return START_STICKY
@@ -114,7 +115,8 @@ class RpcService : Service() {
                 scope.launch { tools.fmc.companion.hub.TetherUserClient.warmUp() }
                 // the watch is back (a restart, a reconnect): the Watch tab and Firmware page read it again
                 WatchLink.back.tryEmit(Unit)
-                listen(session, phone)
+                tools.fmc.companion.hub.HubService.attachSession(session)
+                try { listen(session, phone) } finally { tools.fmc.companion.hub.HubService.detachSession(session) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {

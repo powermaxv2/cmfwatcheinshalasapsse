@@ -370,6 +370,44 @@ class HubTetherUserService : IHubTetherService.Stub {
         false to "${root.javaClass.simpleName}: ${root.message}"
     }
 
+    override fun lockScreen(): String = runCatching {
+        val p = Runtime.getRuntime().exec(arrayOf("sh", "-c", "input keyevent 223"))
+        val ok = p.waitFor(2, TimeUnit.SECONDS) && p.exitValue() == 0
+        if (ok) okJson("Écran verrouillé") else errJson("keyevent 223 échoué")
+    }.getOrElse { errJson("lockScreen: ${it.message}") }
+
+    override fun setDnd(enable: Boolean): String = runCatching {
+        val arg = if (enable) "on" else "off"
+        val p = Runtime.getRuntime().exec(arrayOf("sh", "-c", "cmd notification set_dnd $arg"))
+        val ok = p.waitFor(2, TimeUnit.SECONDS) && p.exitValue() == 0
+        if (ok) okJson("DND=$arg") else errJson("cmd notification set_dnd $arg échoué")
+    }.getOrElse { errJson("setDnd: ${it.message}") }
+
+    override fun readSoftApConfig(): String = runCatching {
+        val wm = context.getSystemService(Context.WIFI_SERVICE) ?: return errJson("wifi service null")
+        val cfg = runCatching { wm.javaClass.getMethod("getSoftApConfiguration").invoke(wm) }.getOrNull()
+            ?: return errJson("getSoftApConfiguration indisponible")
+        val ssid = runCatching { cfg.javaClass.getMethod("getSsid").invoke(cfg) as? String }.getOrNull()
+            ?: runCatching {
+                val wifiSsid = cfg.javaClass.getMethod("getWifiSsid").invoke(cfg)
+                val bytes = wifiSsid?.javaClass?.getMethod("getBytes")?.invoke(wifiSsid) as? ByteArray
+                bytes?.toString(Charsets.UTF_8)
+            }.getOrNull()
+            ?: ""
+        val pass = runCatching { cfg.javaClass.getMethod("getPassphrase").invoke(cfg) as? String }.getOrNull() ?: ""
+        val secType = runCatching { cfg.javaClass.getMethod("getSecurityType").invoke(cfg) as? Int }.getOrNull() ?: 1
+        val sec = if (secType == 0 || pass.isEmpty()) "nopass" else "WPA"
+        JSONObject()
+            .put("ok", ssid.isNotBlank())
+            .put("ssid", ssid)
+            .put("pass", pass)
+            .put("sec", sec)
+            .toString()
+    }.getOrElse {
+        val root = it.cause ?: it
+        errJson("readSoftApConfig: ${root.javaClass.simpleName}: ${root.message}")
+    }
+
     private fun execSh(cmd: String): String = runCatching {
         val p = Runtime.getRuntime().exec(arrayOf("sh", "-c", cmd))
         val text = p.inputStream.bufferedReader().readText()
